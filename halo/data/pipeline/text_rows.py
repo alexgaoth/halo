@@ -4,7 +4,7 @@ import functools
 from collections.abc import Callable
 from typing import Any
 
-from transformers import PreTrainedTokenizer
+from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase
 
 from halo.data.chat_render import (
     render_chat_template,
@@ -28,6 +28,9 @@ _TEXT_RENDER_KNOBS = (
     "interleaved_thinking",
     *TEMPLATE_COLUMN_KNOBS,
 )
+
+# HF BPE's default word cache holds 10,000 entries; widening per worker avoids repeated BPE merges on large corpora.
+_BPE_WORD_CACHE_SIZE = 100_000
 
 
 def text_render_kwargs(args) -> dict[str, Any]:
@@ -152,31 +155,64 @@ def build_chat_row_processor(
     return process_row
 
 
+def _resize_bpe_cache(tokenizer: PreTrainedTokenizer, capacity: int) -> None:
+    """Widen a fast BPE tokenizer's in-memory word cache; skips non-BPE, slow and test tokenizers."""
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    model = getattr(backend, "model", None)
+    resize = getattr(model, "_resize_cache", None)
+    if callable(resize):
+        resize(capacity)
+
+
 def build_text_row_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
-) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Row map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the typed
-    rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split``
-    keeps it, ``bfd`` drops it)."""
+    include_attention_mask: bool = True,
+) -> Callable[[dict[str, list[Any]]], dict[str, list[list[int]]]]:
+    """Batched map for raw-text (pretraining) documents: appends a trailing EOS per document so packing keeps
+    boundaries, and drops empty/non-string texts and rows whose final ``input_ids`` is empty. ``truncate=False`` when
+    packing leaves overflow to the strategy (``bfd_split`` keeps it, ``bfd`` drops it)."""
     eos_id = tokenizer.eos_token_id
+    add_eos = append_eos and eos_id is not None
+    # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
+    cap = max(0, max_length - 1) if add_eos else max(0, max_length)
+    batch_encode = isinstance(tokenizer, PreTrainedTokenizerBase)
+    resized = False
 
-    def process_row(row: dict[str, Any]) -> dict[str, Any]:
-        text = row.get(text_field)
-        if not isinstance(text, str) or not text:
-            return build_rejection_row()
-        ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
-        add_eos = append_eos and eos_id is not None
-        # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
-        if truncate:
-            cap = max_length - 1 if add_eos else max_length
-            if len(ids) > cap:
+    def process_batch(batch: dict[str, list[Any]]) -> dict[str, list[list[int]]]:
+        nonlocal resized
+        if not resized:
+            _resize_bpe_cache(tokenizer, _BPE_WORD_CACHE_SIZE)
+            resized = True
+        texts = [text for text in batch.get(text_field, ()) if isinstance(text, str) and text]
+        if not texts:
+            return {"input_ids": [], "attention_mask": []} if include_attention_mask else {"input_ids": []}
+        if batch_encode:
+            encoded = tokenizer(
+                texts,
+                add_special_tokens=False,
+                truncation=False,
+                return_attention_mask=False,
+                return_token_type_ids=False,
+            )["input_ids"]
+        else:
+            encoded = [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts]
+        kept_ids: list[list[int]] = []
+        for ids in encoded:
+            if truncate and len(ids) > cap:
                 ids = ids[:cap]
-        if add_eos:
-            ids = ids + [eos_id]
-        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+            if add_eos:
+                if batch_encode and isinstance(ids, list):
+                    ids.append(eos_id)
+                else:
+                    ids = [*ids, eos_id]
+            if len(ids):
+                kept_ids.append(ids)
+        if include_attention_mask:
+            return {"input_ids": kept_ids, "attention_mask": [[1] * len(ids) for ids in kept_ids]}
+        return {"input_ids": kept_ids}
 
-    return process_row
+    return process_batch
