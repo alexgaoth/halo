@@ -6,7 +6,7 @@ import pyarrow as pa
 import pytest
 from datasets import Dataset
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
-from transformers import PreTrainedTokenizerFast
+from transformers import PreTrainedTokenizerBase, PreTrainedTokenizerFast
 
 from halo.data.pipeline import map_cache_key
 from halo.data.pipeline.map_cache_key import map_cache_file_name
@@ -15,6 +15,7 @@ from halo.data.preprocessed import tokenization
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.preprocessed.tokenization import tokenize_dataset
+from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy, resolve_tokenizer_backend
 
 _EOS = "<|im_end|>"
 _SPECIAL = "<|im_start|>"
@@ -283,6 +284,71 @@ def test_text_processor_cache_key_distinguishes_knobs(bpe_tokenizer):
     assert cache_name(append_eos=False) != base
     assert cache_name(max_length=64) != base
     assert cache_name(text_field="body") != base
+
+
+@pytest.mark.parametrize("pack_sequences", [False, True], ids=["unpacked", "packed"])
+@pytest.mark.parametrize("num_proc", [1, 2], ids=["proc1", "proc2"])
+def test_gigatoken_backend_batched_text_parity(bpe_tokenizer, pack_sequences, num_proc, tmp_path, monkeypatch):
+    """``GigatokenTokenizerProxy`` spoofs ``__class__`` and enters the batched ``list[str]`` path with
+    ``return_attention_mask=False, return_token_type_ids=False``; verify exact parity with ``hf``."""
+    pytest.importorskip("gigatoken")
+    proxy = resolve_tokenizer_backend(bpe_tokenizer, "gigatoken")
+    assert type(proxy) is GigatokenTokenizerProxy
+    assert isinstance(proxy, PreTrainedTokenizerBase)
+
+    texts = [
+        "The quick brown fox jumps.",
+        "",
+        None,
+        "   ",
+        " ".join(["alpha beta gamma delta"] * 10),
+        f"before {_SPECIAL} middle {_EOS} {_ADDED} after",
+        "Ünïcodé — em—dash… 🚀🔥 日本語",
+        "",
+        "Short.",
+    ]
+    dataset = Dataset.from_dict({"text": texts})
+
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf"))
+    hf_config = PreprocessingConfig(
+        model_name_or_path="fake/bpe",
+        mode="text",
+        max_length=12,
+        pack_sequences=pack_sequences,
+        num_proc=num_proc,
+        tokenizer_backend="hf",
+    )
+    hf_out = tokenize_dataset(dataset, bpe_tokenizer, hf_config)
+
+    calls: list[tuple[bool, dict]] = []
+    if num_proc == 1:
+        orig_call = GigatokenTokenizerProxy.__call__
+
+        def _record_call(self, text=None, **kwargs):
+            calls.append((isinstance(text, list), dict(kwargs)))
+            return orig_call(self, text, **kwargs)
+
+        monkeypatch.setattr(GigatokenTokenizerProxy, "__call__", _record_call)
+
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "gigatoken"))
+    gt_config = PreprocessingConfig(
+        model_name_or_path="fake/bpe",
+        mode="text",
+        max_length=12,
+        pack_sequences=pack_sequences,
+        num_proc=num_proc,
+        tokenizer_backend="gigatoken",
+    )
+    gt_out = tokenize_dataset(dataset, proxy, gt_config)
+
+    if num_proc == 1:
+        assert calls, "GigatokenTokenizerProxy.__call__ was not invoked"
+        assert all(is_batch for is_batch, _ in calls)
+        assert all(
+            kw.get("return_attention_mask") is False and kw.get("return_token_type_ids") is False for _, kw in calls
+        )
+    assert gt_out.column_names == hf_out.column_names
+    assert gt_out[:] == hf_out[:]
 
 
 if __name__ == "__main__":
