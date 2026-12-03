@@ -1,7 +1,7 @@
 #!/usr/bin/env python
-"""A multi-worker coordinated map or filter pickles its callable once (``datasets`` does per worker task, about a
-second each for a captured tokenizer) and writes what a single-process run writes. The cache name comes from the
-bare callable, so ranks at different worker counts name one file."""
+"""A multi-worker coordinated map or filter passes its callable through fork memory without pickling when the pool
+forks, and pickles it once per map otherwise (``datasets`` pickles per worker task, about a second each for a captured
+tokenizer). The cache name comes from the bare callable, so ranks at different worker counts name one file."""
 
 import functools
 import json
@@ -76,8 +76,11 @@ def _isolated_cache(monkeypatch, tmp_path):
     _CountedState.pickles = 0
 
 
+@pytest.mark.parametrize("use_fork", [True, False], ids=["fork", "non-fork"])
 @pytest.mark.parametrize("num_proc", [1, _WORKERS])
-def test_a_map_pickles_its_state_once_whatever_the_worker_count(num_proc):
+def test_a_map_pickles_its_state_once_whatever_the_worker_count(monkeypatch, use_fork, num_proc):
+    if not use_fork:
+        monkeypatch.setattr(coordination, "_uses_fork_start_method", lambda: False)
     mapped = coordinated_map(
         _ROWS,
         _scaled,
@@ -89,17 +92,22 @@ def test_a_map_pickles_its_state_once_whatever_the_worker_count(num_proc):
         fn_kwargs={"state": _CountedState(3)},
     )
     assert mapped["y"] == [3 * x + x for x in _ROWS["x"]]
-    assert _CountedState.pickles == 1
+    expected_pickles = 0 if num_proc > 1 and use_fork and coordination._uses_fork_start_method() else 1
+    assert _CountedState.pickles == expected_pickles
 
 
-def test_every_split_of_a_dataset_dict_shares_the_one_pickle():
+@pytest.mark.parametrize("use_fork", [True, False], ids=["fork", "non-fork"])
+def test_every_split_of_a_dataset_dict_shares_the_one_pickle(monkeypatch, use_fork):
+    if not use_fork:
+        monkeypatch.setattr(coordination, "_uses_fork_start_method", lambda: False)
     splits = DatasetDict({"train": _ROWS, "test": _ROWS.select(range(8))})
     filtered = coordinated_filter(
         splits, _divisible, desc="divisible", num_proc=_WORKERS, fn_kwargs={"state": _CountedState(4)}
     )
     assert filtered["train"]["x"] == [x for x in _ROWS["x"] if x % 4 == 0]
     assert filtered["test"]["x"] == [0, 4]
-    assert _CountedState.pickles == 1
+    expected_pickles = 0 if use_fork and coordination._uses_fork_start_method() else 1
+    assert _CountedState.pickles == expected_pickles
 
 
 def _rows_and_names(result: Dataset | DatasetDict) -> tuple:
@@ -201,9 +209,14 @@ def test_every_rank_holds_the_single_process_rows_under_its_cache_name(tmp_path,
     )
     env = {"HF_DATASETS_CACHE": str(tmp_path / "shared"), **(_PER_NODE_ENV if per_node else {})}
     run_gloo_ranks(_scale_on_rank, _RANKS, str(tmp_path), per_node, env=env)
+    expected_pickles = 0 if coordination._uses_fork_start_method() else 1
     for rank in range(_RANKS):
         record = json.loads((tmp_path / f"rank-{rank}.json").read_text())
-        assert record == {"y": list(reference["y"]), "name": getattr(reference, CACHE_KEY_ATTR), "pickles": 1}
+        assert record == {
+            "y": list(reference["y"]),
+            "name": getattr(reference, CACHE_KEY_ATTR),
+            "pickles": expected_pickles,
+        }
 
 
 @pytest.mark.parametrize(
