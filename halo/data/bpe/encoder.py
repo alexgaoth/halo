@@ -4,6 +4,7 @@ into a content-hashed cache with per-document fallback to HF for added tokens an
 from __future__ import annotations
 
 import array
+import contextlib
 import ctypes
 import fcntl
 import hashlib
@@ -14,6 +15,7 @@ import subprocess
 import tempfile
 import time
 import unicodedata
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +74,7 @@ _loaded_libs: dict[str, ctypes.CDLL] = {}
 _encoder_cache: dict[str, Encoder] = {}
 _compiler_version: str | None = None
 _build_failure_warned: set[str] = set()
+_warm_build: tuple[subprocess.Popen[str], Path, Path, int] | None = None
 
 
 class NativeBuildError(RuntimeError):
@@ -179,8 +182,7 @@ def _configure_lib_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     return lib
 
 
-def build_shared_library(cache_dir: Path | None = None) -> Path:
-    """Compile the native BPE shared library lazily into ``cache_dir`` using a content-addressed key and file lock."""
+def _resolve_build_target(cache_dir: Path | None) -> tuple[Path, Path, str, list[str]]:
     src_dir = Path(__file__).resolve().parent
     src_cpp = src_dir / "bpe_encoder.cpp"
     src_hdr = src_dir / "unicode_tables.h"
@@ -196,8 +198,61 @@ def build_shared_library(cache_dir: Path | None = None) -> Path:
     hasher.update(compiler_ver.encode("utf-8"))
     digest = hasher.hexdigest()[:24]
 
-    target_dir = cache_dir if cache_dir is not None else _resolve_cache_dir()
+    target_dir = Path(os.path.abspath(cache_dir if cache_dir is not None else _resolve_cache_dir()))
     target_so = target_dir / f"bpe_encoder_{digest}.so"
+    cmd_prefix = ["g++", *_COMPILE_FLAGS, "-I", str(src_dir), str(src_cpp), "-o"]
+    return target_dir, target_so, digest, cmd_prefix
+
+
+@contextlib.contextmanager
+def warm_native_bpe_build(cache_dir: Path | None = None) -> Iterator[None]:
+    """Start compiling the native BPE shared library in a child process to overlap with I/O.
+
+    Does nothing when a warm build is already pending, the target exists, or ``g++`` cannot start. On exit, waits for
+    an unconsumed child and removes its temporary file.
+    """
+    global _warm_build
+    if _warm_build is not None:
+        yield
+        return
+    try:
+        target_dir, target_so, digest, cmd_prefix = _resolve_build_target(cache_dir)
+    except (NativeBuildError, OSError) as exc:
+        logger.debug("Skipping native BPE warm build: %s", exc)
+        yield
+        return
+    if target_so.is_file():
+        yield
+        return
+
+    pid = os.getpid()
+    tmp_so = target_dir / f"bpe_encoder_{digest}.{pid}.warm.tmp.so"
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.Popen([*cmd_prefix, str(tmp_so)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except OSError as exc:
+        logger.debug("Skipping native BPE warm build: %s", exc)
+        tmp_so.unlink(missing_ok=True)
+        yield
+        return
+
+    handle = (proc, tmp_so, target_so, pid)
+    _warm_build = handle
+    try:
+        yield
+    finally:
+        if _warm_build is handle and pid == os.getpid():
+            _warm_build = None
+            try:
+                proc.communicate()
+            finally:
+                tmp_so.unlink(missing_ok=True)
+
+
+def build_shared_library(cache_dir: Path | None = None) -> Path:
+    """Compile the native BPE shared library lazily into ``cache_dir`` using a content-addressed key and file lock."""
+    global _warm_build
+    target_dir, target_so, digest, cmd_prefix = _resolve_build_target(cache_dir)
     if target_so.is_file():
         return target_so
 
@@ -209,25 +264,32 @@ def build_shared_library(cache_dir: Path | None = None) -> Path:
             try:
                 if target_so.is_file():
                     return target_so
-                tmp_so = target_dir / f"bpe_encoder_{digest}.{os.getpid()}.tmp.so"
-                cmd = [
-                    "g++",
-                    *_COMPILE_FLAGS,
-                    "-I",
-                    str(src_dir),
-                    str(src_cpp),
-                    "-o",
-                    str(tmp_so),
-                ]
+                if _warm_build is not None and _warm_build[2] == target_so and _warm_build[3] == os.getpid():
+                    warm_proc, tmp_so, _, _ = _warm_build
+                    _warm_build = None
+                else:
+                    warm_proc = None
+                    tmp_so = target_dir / f"bpe_encoder_{digest}.{os.getpid()}.tmp.so"
                 try:
                     t0 = time.perf_counter()
-                    proc = subprocess.run(cmd, capture_output=True, text=True)
-                    if proc.returncode != 0:
+                    if warm_proc is not None:
+                        stdout, stderr = warm_proc.communicate()
+                        returncode = warm_proc.returncode
+                    else:
+                        proc = subprocess.run([*cmd_prefix, str(tmp_so)], capture_output=True, text=True)
+                        stdout, stderr, returncode = proc.stdout, proc.stderr, proc.returncode
+                    if returncode != 0:
                         raise NativeBuildError(
-                            f"Native BPE compilation failed (exit {proc.returncode}):\n{proc.stderr or proc.stdout}"
+                            f"Native BPE compilation failed (exit {returncode}):\n{stderr or stdout}"
                         )
                     os.replace(tmp_so, target_so)
-                    logger.info("Compiled native BPE shared library in %.2fs.", time.perf_counter() - t0)
+                    if warm_proc is not None:
+                        logger.info(
+                            "Compiled native BPE shared library (overlapped; waited %.2fs).",
+                            time.perf_counter() - t0,
+                        )
+                    else:
+                        logger.info("Compiled native BPE shared library in %.2fs.", time.perf_counter() - t0)
                 except BaseException:
                     tmp_so.unlink(missing_ok=True)
                     raise
