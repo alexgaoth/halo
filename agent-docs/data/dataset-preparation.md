@@ -265,9 +265,17 @@ A second run to an output exits before the input loads while another bakes it wi
 (the lock sits beside the scratch directory). Bakes of one output from hosts with different caches are not
 serialized.
 
-Each tokenize, filter, label and pack step writes a full copy of the corpus; `--mode text` tokenizes in batches, drops
-rejected rows inside the tokenize map (skipping the separate filter pass), and omits `attention_mask` when
-`--pack_sequences` is set. The tool writes them to a
+Each tokenize, filter, label and pack step writes a full copy of the corpus. In `--mode text`, tokenization runs in
+batches, drops rejected rows inside the map instead of a separate filter pass, and omits `attention_mask` when
+`--pack_sequences` is set.
+
+For unmodified fast tokenizers on the Qwen2 byte-level BPE pipeline (`NFC` or null normalizer, Qwen2 regex split with
+`ByteLevel`, plain BPE; `halo/data/bpe/encoder.py`), the batched text path uses a native C++ encoder. It compiles with
+`g++` at first use into `$XDG_CACHE_HOME` or `$TMPDIR` and verifies parity against the HF backend. Documents with added
+tokens or non-NFC-inert codepoints fall back per document to HF, and a missing or failing `g++` build warns once and
+keeps the HF path.
+
+The tool writes these intermediate copies to a
 scratch directory under `HF_DATASETS_CACHE`, removed when the bake ends, so peak disk there is those
 copies, plus the baked dataset for an S3 or Hub output. The directory is named after `--output`, so a rerun to the same
 output first removes the copies a killed bake left there. Completion-only labels are stored at the integer

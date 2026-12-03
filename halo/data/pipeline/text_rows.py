@@ -6,6 +6,7 @@ from typing import Any
 
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase, PreTrainedTokenizerFast
 
+from halo.data.bpe.encoder import resolve_cached_encoder, resolve_cached_encoder_key
 from halo.data.chat_render import (
     render_chat_template,
     render_conversation,
@@ -201,31 +202,39 @@ def build_text_row_processor(
     cap = max(0, max_length - 1) if add_eos else max(0, max_length)
     fast_batch_encode = _supports_fast_batch_encode(tokenizer)
     batch_encode = isinstance(tokenizer, PreTrainedTokenizerBase)
+    # Build and probe once in the parent; the closure captures only the string key so map caching stays clean.
+    native_encoder_key = resolve_cached_encoder_key(tokenizer)
     resized = False
 
     def process_batch(batch: dict[str, list[Any]]) -> dict[str, list[list[int]]]:
         nonlocal resized
-        if not resized:
-            _resize_bpe_cache(tokenizer, _BPE_WORD_CACHE_SIZE)
-            resized = True
         texts = [text for text in batch.get(text_field, ()) if isinstance(text, str) and text]
         if not texts:
             return {"input_ids": [], "attention_mask": []} if include_attention_mask else {"input_ids": []}
-        if fast_batch_encode:
-            encoded = [
-                encoding.ids
-                for encoding in tokenizer.backend_tokenizer.encode_batch_fast(texts, add_special_tokens=False)
-            ]
-        elif batch_encode:
-            encoded = tokenizer(
-                texts,
-                add_special_tokens=False,
-                truncation=False,
-                return_attention_mask=False,
-                return_token_type_ids=False,
-            )["input_ids"]
+        native_encoder = (
+            resolve_cached_encoder(native_encoder_key, tokenizer) if native_encoder_key is not None else None
+        )
+        if native_encoder is not None:
+            encoded = native_encoder.encode_batch(texts)
         else:
-            encoded = [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts]
+            if not resized:
+                _resize_bpe_cache(tokenizer, _BPE_WORD_CACHE_SIZE)
+                resized = True
+            if fast_batch_encode:
+                encoded = [
+                    encoding.ids
+                    for encoding in tokenizer.backend_tokenizer.encode_batch_fast(texts, add_special_tokens=False)
+                ]
+            elif batch_encode:
+                encoded = tokenizer(
+                    texts,
+                    add_special_tokens=False,
+                    truncation=False,
+                    return_attention_mask=False,
+                    return_token_type_ids=False,
+                )["input_ids"]
+            else:
+                encoded = [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts]
         kept_ids: list[list[int]] = []
         for ids in encoded:
             if truncate and len(ids) > cap:

@@ -1,0 +1,368 @@
+#!/usr/bin/env python
+"""Tests for Halo's native C++ byte-level BPE encoder: parity on adversarial inputs, fallback triggers,
+unsupported-pipeline rejections, parity-probe failure, and content-hashed build cache/locking."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import logging
+import subprocess
+from pathlib import Path
+
+import pytest
+from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
+from transformers import AutoTokenizer, PreTrainedTokenizerFast
+
+from halo.data.bpe import encoder as bpe_encoder
+from halo.data.bpe.encoder import QWEN2_PATTERN, Encoder, build_shared_library, try_build
+
+_EOS = "<|im_end|>"
+_SPECIAL = "<|im_start|>"
+_ADDED = "<custom_tok>"
+_TRAIN_CORPUS = [
+    "The quick brown fox jumps over the lazy dog. I'm sure they're here and we've got 12345!",
+    "Alpha beta gamma delta epsilon zeta eta theta. She'll say it's fine, he'd go.",
+    "Ünïcodé — em—dash… “quotes” and emoji 🚀🔥 日本語 한국어 العربية",
+    "def compute(x, y):\n    return (x + y) * 2  # comment\n\n\n   ",
+    "longword" * 30 + " " + "z" * 160,
+]
+
+_ADVERSARIAL_FAST_TEXTS = [
+    "",
+    " ",
+    "   ",
+    "\n",
+    "\r\n",
+    "  \r\n  ",
+    "a",
+    "The quick brown fox jumps over the lazy dog.",
+    "I'm you'll he's we've they're it'd wouldn't I'M YOU'LL HE'S WE'VE THEY'RE IT'D 's't're've'm'll'd",
+    " 's ''a 'r1 'l 'a 'sa 'reabc '",
+    "!abc abc\tabc\u00a0abc\rabc\nabc0abc—abc",
+    "0 1 23 4567890 0.12345 ²³ ١٢٣",
+    " !?  !? !?\r\n\n!!!\r\n\t!?—…“”",
+    "   a  1 1   \t\t \u00a0\u00a0a\r a \n a   ",
+    "hello\x00world\x00\x00end",
+    "<div>not an added token</div> <a href='x'>1 < 2</a>",
+    "Ünïcodé — em—dashes… “quotes” and emoji 🚀🔥 日本語 한국어 العربية",
+    "longword" * 25 + " " + "x" * 150 + " " + "0123456789" * 20,
+]
+
+
+def _make_qwen2_tokenizer(
+    *,
+    normalizer=None,
+    use_nfc: bool = True,
+    pattern: str = QWEN2_PATTERN,
+    split_behavior: str = "isolated",
+    split_invert: bool = False,
+    add_prefix_space: bool = False,
+    use_regex: bool = False,
+    dropout: float | None = None,
+    byte_fallback: bool = False,
+    continuing_subword_prefix: str = "",
+    end_of_word_suffix: str = "",
+    ignore_merges: bool = False,
+    unk_token: str | None = None,
+    with_added_tokens: bool = True,
+) -> PreTrainedTokenizerFast:
+    model = models.BPE(
+        dropout=dropout,
+        byte_fallback=byte_fallback,
+        continuing_subword_prefix=continuing_subword_prefix,
+        end_of_word_suffix=end_of_word_suffix,
+        ignore_merges=ignore_merges,
+        unk_token=unk_token,
+    )
+    backend = Tokenizer(model)
+    if normalizer is not None:
+        backend.normalizer = normalizer
+    elif use_nfc:
+        backend.normalizer = normalizers.NFC()
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(pattern), behavior=split_behavior, invert=split_invert),
+            pre_tokenizers.ByteLevel(add_prefix_space=add_prefix_space, use_regex=use_regex),
+        ]
+    )
+    backend.decoder = decoders.ByteLevel()
+    specials = [_EOS, _SPECIAL, "<|pad|>"] if with_added_tokens else []
+    if unk_token is not None:
+        specials.append(unk_token)
+    trainer_kwargs = {
+        "vocab_size": 600,
+        "special_tokens": specials,
+        "initial_alphabet": pre_tokenizers.ByteLevel.alphabet(),
+    }
+    if continuing_subword_prefix:
+        trainer_kwargs["continuing_subword_prefix"] = continuing_subword_prefix
+    if end_of_word_suffix:
+        trainer_kwargs["end_of_word_suffix"] = end_of_word_suffix
+    trainer = trainers.BpeTrainer(**trainer_kwargs)
+    backend.train_from_iterator(_TRAIN_CORPUS, trainer)
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        eos_token=_EOS if with_added_tokens else None,
+        pad_token="<|pad|>" if with_added_tokens else None,
+    )
+    if with_added_tokens:
+        tokenizer.add_tokens([_ADDED])
+    return tokenizer
+
+
+@pytest.fixture(scope="module")
+def synthetic_qwen2_tokenizer() -> PreTrainedTokenizerFast:
+    return _make_qwen2_tokenizer()
+
+
+@pytest.fixture(scope="module")
+def cached_qwen25_tokenizer() -> PreTrainedTokenizerFast:
+    try:
+        return AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B", local_files_only=True)
+    except Exception as exc:
+        pytest.skip(f"Qwen/Qwen2.5-0.5B not present in local HF cache: {exc}")
+
+
+def _hf_ids(tokenizer: PreTrainedTokenizerFast, texts: list[str]) -> list[list[int]]:
+    return [enc.ids for enc in tokenizer.backend_tokenizer.encode_batch_fast(texts, add_special_tokens=False)]
+
+
+def test_adversarial_parity_and_fast_path_synthetic(synthetic_qwen2_tokenizer):
+    enc = try_build(synthetic_qwen2_tokenizer)
+    assert isinstance(enc, Encoder)
+
+    assert enc.encode_batch([]) == []
+    assert enc.encode_batch(["", ""]) == [[], []]
+
+    actual = enc.encode_batch(_ADVERSARIAL_FAST_TEXTS)
+    expected = _hf_ids(synthetic_qwen2_tokenizer, _ADVERSARIAL_FAST_TEXTS)
+    assert actual == expected
+    assert enc.fallback_docs == 0
+    assert enc.total_docs == len(_ADVERSARIAL_FAST_TEXTS) + 2
+
+    # Second pass hits the word cache and must return identical IDs.
+    assert enc.encode_batch(_ADVERSARIAL_FAST_TEXTS) == expected
+    enc.close()
+
+
+def test_null_normalizer_is_supported():
+    tokenizer = _make_qwen2_tokenizer(use_nfc=False)
+    enc = try_build(tokenizer)
+    assert isinstance(enc, Encoder)
+    assert enc.encode_batch(_ADVERSARIAL_FAST_TEXTS) == _hf_ids(tokenizer, _ADVERSARIAL_FAST_TEXTS)
+    enc.close()
+
+
+def test_bpe_non_monotonic_merge_order_and_ties_small_and_large():
+    """Verify exact HF merge priority (lowest rank first, leftmost on ties) on both small (<=64) and large (>64) pieces."""
+    alphabet = pre_tokenizers.ByteLevel.alphabet()
+    vocab = {ch: idx for idx, ch in enumerate(alphabet)}
+    vocab["ab"] = len(vocab)
+    vocab["aba"] = len(vocab)
+    vocab["aa"] = len(vocab)
+    vocab["aaaa"] = len(vocab)
+    merges = [
+        ("ab", "a"),
+        ("a", "b"),
+        ("aa", "aa"),
+        ("a", "a"),
+    ]
+    backend = Tokenizer(models.BPE(vocab=vocab, merges=merges))
+    backend.normalizer = normalizers.NFC()
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(QWEN2_PATTERN), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    backend.decoder = decoders.ByteLevel()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+
+    enc = try_build(tokenizer)
+    assert isinstance(enc, Encoder)
+    texts = [
+        "abab",
+        "ababa",
+        "ababab",
+        "aaa",
+        "aaaaa",
+        "ab" * 40,
+        "a" * 95,
+        "aba" * 50,
+    ]
+    assert enc.encode_batch(texts) == _hf_ids(tokenizer, texts)
+    assert enc.fallback_docs == 0
+    enc.close()
+
+
+def test_fallback_triggers_preserve_order_and_parity(synthetic_qwen2_tokenizer):
+    enc = try_build(synthetic_qwen2_tokenizer)
+    assert isinstance(enc, Encoder)
+
+    mixed = [
+        "clean ascii document",
+        "combining mark e\u0301 here",
+        f"contains special {_SPECIAL} token",
+        "another clean doc with <div>html</div>",
+        f"contains added {_ADDED} token",
+        "long s contraction 'ſ here",
+        "hangul jamo \u1100\u1161 sequence",
+        "final clean doc 🚀",
+    ]
+    actual = enc.encode_batch(mixed)
+    expected = _hf_ids(synthetic_qwen2_tokenizer, mixed)
+    assert actual == expected
+    assert enc.total_docs == len(mixed)
+    # Docs 1 (combining), 2 (special), 4 (added), 5 (U+017F), 6 (Hangul Jamo) must fall back.
+    assert enc.fallback_docs == 5
+    enc.close()
+
+
+@pytest.mark.parametrize(
+    ("label", "factory"),
+    [
+        ("non-fast-object", lambda: object()),
+        ("nfkc-normalizer", lambda: _make_qwen2_tokenizer(normalizer=normalizers.NFKC())),
+        ("wrong-regex", lambda: _make_qwen2_tokenizer(pattern=r"\w+|\s+")),
+        ("wrong-behavior", lambda: _make_qwen2_tokenizer(split_behavior="removed")),
+        ("invert-split", lambda: _make_qwen2_tokenizer(split_invert=True)),
+        ("add-prefix-space", lambda: _make_qwen2_tokenizer(add_prefix_space=True)),
+        ("bytelevel-use-regex", lambda: _make_qwen2_tokenizer(use_regex=True)),
+        ("bpe-dropout", lambda: _make_qwen2_tokenizer(dropout=0.1)),
+        ("bpe-byte-fallback", lambda: _make_qwen2_tokenizer(byte_fallback=True)),
+        ("bpe-continuing-prefix", lambda: _make_qwen2_tokenizer(continuing_subword_prefix="##")),
+        ("bpe-end-suffix", lambda: _make_qwen2_tokenizer(end_of_word_suffix="</w>")),
+        ("bpe-ignore-merges", lambda: _make_qwen2_tokenizer(ignore_merges=True)),
+        ("bpe-unk-token", lambda: _make_qwen2_tokenizer(unk_token="<unk>")),
+    ],
+)
+def test_unsupported_pipelines_return_none_with_debug_log(label, factory, caplog):
+    tok = factory()
+    with caplog.at_level(logging.DEBUG, logger="halo.data.bpe.encoder"):
+        assert try_build(tok) is None, label
+    assert any("Native BPE encoder unsupported" in rec.message for rec in caplog.records), label
+
+
+def test_active_padding_or_truncation_rejected_without_mutating_to_str():
+    tok = _make_qwen2_tokenizer()
+    tok.backend_tokenizer.enable_truncation(max_length=16)
+    before = tok.backend_tokenizer.to_str()
+    assert try_build(tok) is None
+    assert tok.backend_tokenizer.to_str() == before
+
+    tok2 = _make_qwen2_tokenizer()
+    tok2.backend_tokenizer.enable_padding(length=16)
+    before2 = tok2.backend_tokenizer.to_str()
+    assert try_build(tok2) is None
+    assert tok2.backend_tokenizer.to_str() == before2
+
+
+def test_custom_call_subclass_rejected(synthetic_qwen2_tokenizer):
+    class _CustomCallTokenizer(PreTrainedTokenizerFast):
+        def __call__(self, *args, **kwargs):
+            return super().__call__(*args, **kwargs)
+
+    tok = _CustomCallTokenizer(tokenizer_object=synthetic_qwen2_tokenizer.backend_tokenizer)
+    assert try_build(tok) is None
+
+
+@pytest.mark.parametrize("bad_merge", [["", "a"], ["a", ""], " a", "a "])
+def test_empty_merge_half_rejected(synthetic_qwen2_tokenizer, bad_merge):
+    cfg = bpe_encoder.json.loads(synthetic_qwen2_tokenizer.backend_tokenizer.to_str())
+    cfg["model"]["vocab"][""] = len(cfg["model"]["vocab"])
+    cfg["model"]["merges"] = [bad_merge, *cfg["model"]["merges"]]
+    parsed = bpe_encoder._parse_tables(cfg)
+    assert isinstance(parsed, str)
+    assert "empty BPE merge half" in parsed
+
+
+def test_encode_batch_oom_or_error_raises_clearly(synthetic_qwen2_tokenizer, monkeypatch):
+    enc = try_build(synthetic_qwen2_tokenizer)
+    assert isinstance(enc, Encoder)
+    try:
+
+        class _FailingLib:
+            def halo_bpe_encode_batch(self, *args):
+                return -1
+
+            def halo_bpe_destroy(self, handle):
+                enc._lib.halo_bpe_destroy(handle)
+
+        orig_lib = enc._lib
+        monkeypatch.setattr(enc, "_lib", _FailingLib())
+        with pytest.raises(RuntimeError, match="out of memory"):
+            enc.encode_batch(["hello world"])
+        monkeypatch.setattr(enc, "_lib", orig_lib)
+    finally:
+        enc.close()
+
+
+def test_parity_probe_raises_loudly_on_mismatch(synthetic_qwen2_tokenizer, monkeypatch):
+    orig = Encoder.encode_batch
+
+    def _corrupted(self, texts: list[str]) -> list[list[int]]:
+        out = orig(self, texts)
+        if out and len(out) > 1 and out[1]:
+            out[1][0] ^= 1
+        return out
+
+    monkeypatch.setattr(Encoder, "encode_batch", _corrupted)
+    with pytest.raises(ValueError, match="diverges from backend_tokenizer.encode_batch_fast"):
+        try_build(synthetic_qwen2_tokenizer)
+
+
+def test_build_cache_hits_and_concurrent_lock(tmp_path, monkeypatch):
+    cache_dir = tmp_path / "bpe_cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_dir))
+
+    # Concurrent cold builds against an empty cache directory must produce one valid .so with no leftover temps.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(build_shared_library, cache_dir) for _ in range(4)]
+        paths = [f.result() for f in futures]
+    assert len(set(paths)) == 1
+    so_path = paths[0]
+    assert so_path.is_file()
+    assert not list(cache_dir.glob("*.tmp.so"))
+
+    # Warm hit must not invoke g++.
+    orig_run = subprocess.run
+
+    def _forbid_compile(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "g++" and "-shared" in cmd:
+            raise AssertionError("g++ should not run on a warm build cache")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _forbid_compile)
+    assert build_shared_library(cache_dir) == so_path
+
+    # Fallback to TMPDIR when XDG_CACHE_HOME is unset.
+    tmp_fallback = tmp_path / "tmp_fallback"
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    monkeypatch.setenv("TMPDIR", str(tmp_fallback))
+    resolved = bpe_encoder._resolve_cache_dir()
+    assert resolved == Path(tmp_fallback) / "halo_bpe_cache"
+
+
+def test_qwen25_cached_tokenizer_parity_and_fallbacks(cached_qwen25_tokenizer):
+    enc = try_build(cached_qwen25_tokenizer)
+    assert isinstance(enc, Encoder)
+
+    fast_actual = enc.encode_batch(_ADVERSARIAL_FAST_TEXTS)
+    fast_expected = _hf_ids(cached_qwen25_tokenizer, _ADVERSARIAL_FAST_TEXTS)
+    assert fast_actual == fast_expected
+    assert enc.fallback_docs == 0
+
+    enc.reset_stats()
+    fallback_docs = [
+        "hello <|im_start|>user\nhi<|im_end|>",
+        "cafe\u0301",
+        "archaic 'ſ contraction",
+        "hangul \u1100\u1161",
+    ]
+    assert enc.encode_batch(fallback_docs) == _hf_ids(cached_qwen25_tokenizer, fallback_docs)
+    assert enc.fallback_docs == len(fallback_docs)
+    enc.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

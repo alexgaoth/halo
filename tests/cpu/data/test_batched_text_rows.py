@@ -3,14 +3,19 @@
 ``attention_mask`` omission, BPE cache resizing without mutating ``to_str()``, and cache-key cleanliness."""
 
 import copy
+import logging
+import os
+import subprocess
 
 import pyarrow as pa
 import pytest
 from datasets import Dataset
-from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
-from transformers import PreTrainedTokenizerBase, PreTrainedTokenizerFast
+from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
+from transformers import AutoTokenizer, PreTrainedTokenizerBase, PreTrainedTokenizerFast
 
-from halo.data.pipeline import map_cache_key
+from halo.data.bpe import encoder as bpe_encoder
+from halo.data.bpe.encoder import QWEN2_PATTERN, Encoder, resolve_cached_encoder_key
+from halo.data.pipeline import map_cache_key, text_rows
 from halo.data.pipeline.map_cache_key import map_cache_file_name
 from halo.data.pipeline.text_rows import build_text_row_processor
 from halo.data.preprocessed import tokenization
@@ -550,6 +555,262 @@ def test_fast_batch_encode_falls_back_on_subclass_overrides_and_split_special_to
     )({"text": texts})
     assert calls == [1]
     assert out["input_ids"] == expected
+
+
+@pytest.fixture(scope="module")
+def qwen2_tokenizer() -> PreTrainedTokenizerFast:
+    """In-memory Qwen2-style fast tokenizer (NFC + Qwen2 Split + ByteLevel + BPE) accepted by the native encoder."""
+    backend = Tokenizer(models.BPE())
+    backend.normalizer = normalizers.NFC()
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(QWEN2_PATTERN), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    backend.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=512,
+        special_tokens=[_EOS, _SPECIAL, "<|pad|>"],
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+    )
+    backend.train_from_iterator(
+        [*_CORPUS, "I'm sure you'll see he's got what they're doing. 12345!\r\n  trailing   "],
+        trainer,
+    )
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token=_EOS, pad_token="<|pad|>")
+    tokenizer.add_tokens([_ADDED])
+    return tokenizer
+
+
+@pytest.fixture(scope="module")
+def cached_qwen25_tokenizer() -> PreTrainedTokenizerFast:
+    try:
+        return AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B", local_files_only=True)
+    except Exception as exc:
+        pytest.skip(f"Qwen/Qwen2.5-0.5B not present in local HF cache: {exc}")
+
+
+_NATIVE_INTEGRATION_TEXTS = [
+    "The quick brown fox jumps over the lazy dog. I'm sure they're here.",
+    "",
+    None,
+    "   ",
+    " ".join(["alpha beta gamma delta"] * 10),
+    f"before {_SPECIAL} middle {_EOS} {_ADDED} after",
+    "combining mark e\u0301 and hangul \u1100\u1161 and long s 'ſ",
+    "Ünïcodé — em—dash… 🚀🔥 日本語 한국어",
+    "def f(x):\n\treturn x * 2  # comment\r\n\r\n",
+    "Short.",
+]
+
+
+def _assert_native_matches_hf(
+    tokenizer: PreTrainedTokenizerFast,
+    *,
+    pack_sequences: bool,
+    num_proc: int,
+    tmp_path,
+    monkeypatch,
+) -> None:
+    dataset = Dataset.from_dict({"text": _NATIVE_INTEGRATION_TEXTS})
+    config = PreprocessingConfig(
+        model_name_or_path="fake/qwen2",
+        mode="text",
+        max_length=16,
+        pack_sequences=pack_sequences,
+        num_proc=num_proc,
+    )
+
+    resize_calls: list[int] = []
+    orig_resize = text_rows._resize_bpe_cache
+    monkeypatch.setattr(text_rows, "_resize_bpe_cache", lambda tok, cap: resize_calls.append(cap))
+
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "native"))
+    native_out = tokenize_dataset(dataset, tokenizer, config)
+    if num_proc == 1:
+        assert resize_calls == [], "_resize_bpe_cache must be skipped when native path is active"
+
+    monkeypatch.setattr(text_rows, "_resize_bpe_cache", orig_resize)
+    monkeypatch.setattr(text_rows, "resolve_cached_encoder_key", lambda tok: None)
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf"))
+    hf_out = tokenize_dataset(dataset, tokenizer, config)
+
+    assert native_out.column_names == hf_out.column_names
+    assert native_out[:] == hf_out[:]
+    assert len(native_out) > 0
+
+
+@pytest.mark.parametrize("pack_sequences", [False, True], ids=["unpacked", "packed"])
+@pytest.mark.parametrize("num_proc", [1, 2], ids=["proc1", "proc2"])
+def test_native_text_map_matches_hf_synthetic_qwen2(qwen2_tokenizer, pack_sequences, num_proc, tmp_path, monkeypatch):
+    assert resolve_cached_encoder_key(qwen2_tokenizer) is not None
+    _assert_native_matches_hf(
+        qwen2_tokenizer,
+        pack_sequences=pack_sequences,
+        num_proc=num_proc,
+        tmp_path=tmp_path,
+        monkeypatch=monkeypatch,
+    )
+
+
+@pytest.mark.parametrize("pack_sequences", [False, True], ids=["unpacked", "packed"])
+@pytest.mark.parametrize("num_proc", [1, 2], ids=["proc1", "proc2"])
+def test_native_text_map_matches_hf_cached_qwen25(
+    cached_qwen25_tokenizer, pack_sequences, num_proc, tmp_path, monkeypatch
+):
+    assert resolve_cached_encoder_key(cached_qwen25_tokenizer) is not None
+    _assert_native_matches_hf(
+        cached_qwen25_tokenizer,
+        pack_sequences=pack_sequences,
+        num_proc=num_proc,
+        tmp_path=tmp_path,
+        monkeypatch=monkeypatch,
+    )
+
+
+def test_refused_tokenizer_stays_on_hf_path(bpe_tokenizer):
+    """A fast BPE tokenizer outside the native allowlist returns no cache key and stays on HF."""
+    assert resolve_cached_encoder_key(bpe_tokenizer) is None
+    dataset = Dataset.from_dict({"text": _NATIVE_INTEGRATION_TEXTS})
+    config = PreprocessingConfig(model_name_or_path="fake/bpe", mode="text", max_length=16, num_proc=1)
+    tokenized = tokenize_dataset(dataset, bpe_tokenizer, config)
+    assert tokenized["input_ids"] == _reference_text_rows(
+        _NATIVE_INTEGRATION_TEXTS, bpe_tokenizer, max_length=16, append_eos=True, truncate=True
+    )
+
+
+def test_native_processor_closure_captures_only_key_and_avoids_unfingerprintable_warning(qwen2_tokenizer, monkeypatch):
+    before = qwen2_tokenizer.backend_tokenizer.to_str()
+    warnings_seen: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        map_cache_key,
+        "_warn_unfingerprintable",
+        lambda owner, kind: warnings_seen.append((owner, kind)),
+    )
+
+    proc = build_text_row_processor(qwen2_tokenizer, max_length=32, include_attention_mask=False)
+    cell_values = [cell.cell_contents for cell in (proc.__closure__ or ())]
+    assert not any(isinstance(val, Encoder) for val in cell_values)
+    expected_key = resolve_cached_encoder_key(qwen2_tokenizer)
+    assert expected_key is not None and expected_key in cell_values
+
+    dataset = Dataset.from_dict({"text": ["The quick brown fox jumps over the lazy dog.", "Short."]})
+    cache_name = map_cache_file_name("map", proc, dataset, "tokenizing train", {"batched": True})
+    assert cache_name.startswith("cache-")
+    assert warnings_seen == []
+    assert qwen2_tokenizer.backend_tokenizer.to_str() == before
+
+
+def test_native_encoder_parent_builds_once_and_forked_workers_reuse_it(qwen2_tokenizer, tmp_path, monkeypatch):
+    build_log = tmp_path / "builds.log"
+    orig_build = bpe_encoder._build_verified_encoder
+
+    def _recording_build(tokenizer, serialized, *, cache_dir=None):
+        with open(build_log, "a", encoding="utf-8") as fh:
+            fh.write(f"{os.getpid()}\n")
+        return orig_build(tokenizer, serialized, cache_dir=cache_dir)
+
+    monkeypatch.setattr(bpe_encoder, "_build_verified_encoder", _recording_build)
+    monkeypatch.setattr(bpe_encoder, "_encoder_cache", {})
+
+    dataset = Dataset.from_dict({"text": _NATIVE_INTEGRATION_TEXTS * 4})
+    config = PreprocessingConfig(model_name_or_path="fake/qwen2", mode="text", max_length=16, num_proc=2)
+    tokenized = tokenize_dataset(dataset, qwen2_tokenizer, config)
+    assert len(tokenized) > 0
+    assert build_log.read_text(encoding="utf-8").splitlines() == [str(os.getpid())]
+
+    # Spawn-style cache miss in a worker rebuilds lazily from the tokenizer against the warm .so.
+    proc = build_text_row_processor(qwen2_tokenizer, max_length=16, include_attention_mask=False)
+    bpe_encoder._encoder_cache.clear()
+    out = proc({"text": ["The quick brown fox."]})
+    assert out["input_ids"] == _reference_text_rows(
+        ["The quick brown fox."], qwen2_tokenizer, max_length=16, append_eos=True, truncate=True
+    )
+    assert len(build_log.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_native_encoder_falls_back_to_hf_when_gxx_missing(qwen2_tokenizer, tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cold_cache"))
+    monkeypatch.setattr(bpe_encoder, "_encoder_cache", {})
+    monkeypatch.setattr(bpe_encoder, "_loaded_libs", {})
+    monkeypatch.setattr(bpe_encoder, "_compiler_version", None)
+    monkeypatch.setattr(bpe_encoder, "_build_failure_warned", set())
+
+    orig_run = subprocess.run
+
+    def _missing_gxx(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "g++":
+            raise FileNotFoundError("No such file or directory: 'g++'")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _missing_gxx)
+
+    dataset = Dataset.from_dict({"text": _NATIVE_INTEGRATION_TEXTS})
+    config = PreprocessingConfig(model_name_or_path="fake/qwen2", mode="text", max_length=16, num_proc=1)
+    with caplog.at_level(logging.WARNING, logger="halo.data.bpe.encoder"):
+        tokenized = tokenize_dataset(dataset, qwen2_tokenizer, config)
+        # Second build attempt with the same failure must not emit a duplicate warning.
+        assert resolve_cached_encoder_key(qwen2_tokenizer) is None
+
+    warnings = [rec.message for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "g++" in warnings[0]
+    assert tokenized["input_ids"] == _reference_text_rows(
+        _NATIVE_INTEGRATION_TEXTS, qwen2_tokenizer, max_length=16, append_eos=True, truncate=True
+    )
+
+
+def test_native_encoder_parity_mismatch_still_raises_in_processor(qwen2_tokenizer, monkeypatch):
+    monkeypatch.setattr(bpe_encoder, "_encoder_cache", {})
+    orig = Encoder.encode_batch
+
+    def _corrupted(self, texts: list[str]) -> list[list[int]]:
+        out = orig(self, texts)
+        if out and len(out) > 1 and out[1]:
+            out[1][0] ^= 1
+        return out
+
+    monkeypatch.setattr(Encoder, "encode_batch", _corrupted)
+    with pytest.raises(ValueError, match="diverges from backend_tokenizer.encode_batch_fast"):
+        build_text_row_processor(qwen2_tokenizer, max_length=16)
+
+
+def test_gigatoken_proxy_bypasses_native_encoder_on_qwen2(qwen2_tokenizer, tmp_path, monkeypatch):
+    pytest.importorskip("gigatoken")
+    assert resolve_cached_encoder_key(qwen2_tokenizer) is not None
+    proxy = resolve_tokenizer_backend(qwen2_tokenizer, "gigatoken")
+    assert type(proxy) is GigatokenTokenizerProxy
+    assert resolve_cached_encoder_key(proxy) is None
+
+    calls: list[bool] = []
+    orig_call = GigatokenTokenizerProxy.__call__
+
+    def _record_call(self, text=None, **kwargs):
+        calls.append(isinstance(text, list))
+        return orig_call(self, text, **kwargs)
+
+    monkeypatch.setattr(GigatokenTokenizerProxy, "__call__", _record_call)
+    dataset = Dataset.from_dict({"text": _NATIVE_INTEGRATION_TEXTS})
+
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "gt"))
+    gt_out = tokenize_dataset(
+        dataset,
+        proxy,
+        PreprocessingConfig(
+            model_name_or_path="fake/qwen2", mode="text", max_length=16, num_proc=1, tokenizer_backend="gigatoken"
+        ),
+    )
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "native"))
+    native_out = tokenize_dataset(
+        dataset,
+        qwen2_tokenizer,
+        PreprocessingConfig(
+            model_name_or_path="fake/qwen2", mode="text", max_length=16, num_proc=1, tokenizer_backend="hf"
+        ),
+    )
+    assert calls and all(calls)
+    assert gt_out[:] == native_out[:]
 
 
 if __name__ == "__main__":

@@ -1,0 +1,592 @@
+"""Native C++ byte-level BPE encoder for allowlisted HuggingFace fast tokenizers, compiled lazily
+into a content-hashed cache with per-document fallback to HF for non-NFC-inert text and added tokens."""
+
+from __future__ import annotations
+
+import array
+import ctypes
+import fcntl
+import hashlib
+import json
+import logging
+import os
+import subprocess
+import tempfile
+import time
+import unicodedata
+from pathlib import Path
+from typing import Any
+
+from transformers import PreTrainedTokenizerBase, PreTrainedTokenizerFast
+
+from halo.log import warn_once
+
+logger = logging.getLogger(__name__)
+
+QWEN2_PATTERN = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|"
+    r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+
+_COMPILE_FLAGS: tuple[str, ...] = ("-O3", "-std=c++17", "-shared", "-fPIC")
+_MAX_SPECIAL_PROBES = 8
+_PROBE_TEXTS: tuple[str, ...] = (
+    "",
+    "The quick brown fox jumps over the lazy dog. 12345",
+    "I'm sure you'll see he's got what we've and they're doing, it'd be I'M YOU'LL HE'S WE'VE THEY'RE IT'D 's't're've'm'll'd",
+    " 's ''a 'r1 'l 'a 'sa 'reabc 'ſ",
+    "a1b23c 0 9999999999 0.12345",
+    " !? !! !?\r\n\n  !? \t!? \r\n \n \r\n\r\n   trailing   spaces   ",
+    "  a   b\t\tc\n\nd\r\re   ",
+    "Ünïcodé — em—dashes… “quotes” and emoji 🚀🔥 日本語 한국어 العربية",
+    "e\u0301 combining mark and \u1100\u1161 hangul jamo",
+    "longword" * 20 + " " + "x" * 150,
+    "def f(x):\n\treturn x * 2  # comment\n\n\n   ",
+    "embedded\x00nul\x00bytes",
+)
+
+# Process-local caches: lowercase per Halo mutable-module-state convention.
+_loaded_libs: dict[str, ctypes.CDLL] = {}
+_encoder_cache: dict[str, Encoder] = {}
+_compiler_version: str | None = None
+_build_failure_warned: set[str] = set()
+
+
+class NativeBuildError(RuntimeError):
+    """Raised when compiling or loading the native BPE shared library fails."""
+
+
+def _gpt2_byte_to_unicode() -> list[str]:
+    """GPT-2 invertible byte-to-Unicode table mapping each byte 0..255 to a single char."""
+    direct = (
+        list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    chars = list(direct)
+    extra = 0
+    direct_set = set(direct)
+    for byte in range(256):
+        if byte not in direct_set:
+            direct.append(byte)
+            chars.append(256 + extra)
+            extra += 1
+    table = [""] * 256
+    for byte, codepoint in zip(direct, chars, strict=True):
+        table[byte] = chr(codepoint)
+    return table
+
+
+_GPT2_BYTE_TO_UNICODE: tuple[str, ...] = tuple(_gpt2_byte_to_unicode())
+
+
+def _resolve_cache_dir() -> Path:
+    base = os.environ.get("XDG_CACHE_HOME") or os.environ.get("TMPDIR") or tempfile.gettempdir()
+    return Path(base) / "halo_bpe_cache"
+
+
+def _resolve_compiler_version() -> str:
+    global _compiler_version
+    if _compiler_version is None:
+        try:
+            proc = subprocess.run(
+                ["g++", "--version"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise NativeBuildError(f"g++ compiler unavailable: {exc}") from exc
+        _compiler_version = proc.stdout.strip()
+    return _compiler_version
+
+
+def _configure_lib_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
+    lib.halo_bpe_create.argtypes = [
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.halo_bpe_create.restype = ctypes.c_void_p
+
+    lib.halo_bpe_destroy.argtypes = [ctypes.c_void_p]
+    lib.halo_bpe_destroy.restype = None
+
+    lib.halo_bpe_encode_batch.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_int32)),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.halo_bpe_encode_batch.restype = ctypes.c_int
+
+    lib.halo_bpe_scan_debug.argtypes = [
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32)),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint8),
+    ]
+    lib.halo_bpe_scan_debug.restype = ctypes.c_int
+    return lib
+
+
+def build_shared_library(cache_dir: Path | None = None) -> Path:
+    """Compile the native BPE shared library lazily into ``cache_dir`` using a content-addressed key and file lock."""
+    src_dir = Path(__file__).resolve().parent
+    src_cpp = src_dir / "bpe_encoder.cpp"
+    src_hdr = src_dir / "unicode_tables.h"
+
+    compiler_ver = _resolve_compiler_version()
+    hasher = hashlib.sha256()
+    hasher.update(src_cpp.read_bytes())
+    hasher.update(b"\x00")
+    hasher.update(src_hdr.read_bytes())
+    hasher.update(b"\x00")
+    hasher.update(" ".join(_COMPILE_FLAGS).encode("utf-8"))
+    hasher.update(b"\x00")
+    hasher.update(compiler_ver.encode("utf-8"))
+    digest = hasher.hexdigest()[:24]
+
+    target_dir = cache_dir if cache_dir is not None else _resolve_cache_dir()
+    target_so = target_dir / f"bpe_encoder_{digest}.so"
+    if target_so.is_file():
+        return target_so
+
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = target_dir / f"bpe_encoder_{digest}.lock"
+        with open(lock_path, "a+b") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                if target_so.is_file():
+                    return target_so
+                tmp_so = target_dir / f"bpe_encoder_{digest}.{os.getpid()}.tmp.so"
+                cmd = [
+                    "g++",
+                    *_COMPILE_FLAGS,
+                    "-I",
+                    str(src_dir),
+                    str(src_cpp),
+                    "-o",
+                    str(tmp_so),
+                ]
+                try:
+                    t0 = time.perf_counter()
+                    proc = subprocess.run(cmd, capture_output=True, text=True)
+                    if proc.returncode != 0:
+                        raise NativeBuildError(
+                            f"Native BPE compilation failed (exit {proc.returncode}):\n{proc.stderr or proc.stdout}"
+                        )
+                    os.replace(tmp_so, target_so)
+                    logger.info("Compiled native BPE shared library in %.2fs.", time.perf_counter() - t0)
+                except BaseException:
+                    tmp_so.unlink(missing_ok=True)
+                    raise
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    except OSError as exc:
+        raise NativeBuildError(f"Native BPE build failed: {exc}") from exc
+    return target_so
+
+
+def load_shared_library(cache_dir: Path | None = None) -> ctypes.CDLL:
+    """Build (if absent) and load the native BPE shared library for the current process."""
+    so_path = build_shared_library(cache_dir=cache_dir)
+    key = str(so_path)
+    lib = _loaded_libs.get(key)
+    if lib is None:
+        try:
+            lib = _configure_lib_signatures(ctypes.CDLL(key))
+        except OSError as exc:
+            raise NativeBuildError(f"Failed to load native BPE shared library {key}: {exc}") from exc
+        _loaded_libs[key] = lib
+    return lib
+
+
+def _find_unsupported_pipeline_reason(cfg: dict[str, Any]) -> str | None:
+    """Return an error reason if ``cfg`` falls outside the exact supported allowlist, else None."""
+    if cfg.get("padding") is not None:
+        return "backend padding is enabled"
+    if cfg.get("truncation") is not None:
+        return "backend truncation is enabled"
+
+    normalizer = cfg.get("normalizer")
+    if normalizer is not None and normalizer != {"type": "NFC"}:
+        return f"unsupported normalizer {normalizer!r}"
+
+    pre = cfg.get("pre_tokenizer")
+    if not isinstance(pre, dict) or pre.get("type") != "Sequence":
+        return f"unsupported pre_tokenizer {pre!r}"
+    pretokenizers = pre.get("pretokenizers")
+    if not isinstance(pretokenizers, list) or len(pretokenizers) != 2:
+        return f"expected 2 pretokenizers in Sequence, got {pretokenizers!r}"
+
+    split_cfg, byte_cfg = pretokenizers
+    if (
+        not isinstance(split_cfg, dict)
+        or split_cfg.get("type") != "Split"
+        or split_cfg.get("pattern") != {"Regex": QWEN2_PATTERN}
+        or split_cfg.get("behavior") != "Isolated"
+        or split_cfg.get("invert") is not False
+    ):
+        return f"unsupported Split pre_tokenizer {split_cfg!r}"
+
+    if (
+        not isinstance(byte_cfg, dict)
+        or byte_cfg.get("type") != "ByteLevel"
+        or byte_cfg.get("add_prefix_space") is not False
+        or byte_cfg.get("use_regex") is not False
+    ):
+        return f"unsupported ByteLevel pre_tokenizer {byte_cfg!r}"
+
+    model = cfg.get("model")
+    if not isinstance(model, dict) or model.get("type") != "BPE":
+        return f"unsupported model type {model.get('type') if isinstance(model, dict) else model!r}"
+    if model.get("dropout") is not None:
+        return f"non-null BPE dropout {model.get('dropout')!r}"
+    if model.get("byte_fallback", False) is not False:
+        return "BPE byte_fallback is enabled"
+    if model.get("continuing_subword_prefix") not in ("", None):
+        return f"non-empty continuing_subword_prefix {model.get('continuing_subword_prefix')!r}"
+    if model.get("end_of_word_suffix") not in ("", None):
+        return f"non-empty end_of_word_suffix {model.get('end_of_word_suffix')!r}"
+    if model.get("ignore_merges", False) is not False:
+        return "BPE ignore_merges is enabled"
+    if model.get("unk_token") is not None:
+        return f"non-null BPE unk_token {model.get('unk_token')!r}"
+
+    vocab = model.get("vocab")
+    merges = model.get("merges")
+    if not isinstance(vocab, dict) or not isinstance(merges, list):
+        return "missing BPE vocab or merges"
+
+    for ch in _GPT2_BYTE_TO_UNICODE:
+        if ch not in vocab:
+            return f"vocab missing ByteLevel base symbol {ch!r}"
+
+    added_tokens = cfg.get("added_tokens") or []
+    if not isinstance(added_tokens, list):
+        return "malformed added_tokens"
+    for entry in added_tokens:
+        if not isinstance(entry, dict) or not isinstance(entry.get("content"), str) or not entry["content"]:
+            return f"malformed added_tokens entry {entry!r}"
+    return None
+
+
+def _parse_tables(
+    cfg: dict[str, Any],
+) -> tuple[array.array, array.array, array.array, array.array, bytes, array.array] | str:
+    """Extract byte token IDs, BPE merge ID triples, and added-token UTF-8 patterns from tokenizer JSON."""
+    model = cfg["model"]
+    vocab: dict[str, int] = model["vocab"]
+    vocab_get = vocab.get
+    byte_ids = array.array("i", (vocab[ch] for ch in _GPT2_BYTE_TO_UNICODE))
+
+    merge_left = array.array("i")
+    merge_right = array.array("i")
+    merge_out = array.array("i")
+    append_left = merge_left.append
+    append_right = merge_right.append
+    append_out = merge_out.append
+    for entry in model["merges"]:
+        if isinstance(entry, str):
+            parts = entry.split(" ")
+            if len(parts) != 2:
+                return f"malformed BPE merge string {entry!r}"
+            left, right = parts
+        elif isinstance(entry, list) and len(entry) == 2 and type(entry[0]) is str and type(entry[1]) is str:
+            left, right = entry
+        else:
+            return f"malformed BPE merge entry {entry!r}"
+        if not left or not right:
+            return f"empty BPE merge half in {entry!r}"
+        lid = vocab_get(left)
+        rid = vocab_get(right)
+        mid = vocab_get(left + right)
+        if lid is None or rid is None or mid is None:
+            return f"merge ({left!r}, {right!r}) references token absent from vocab"
+        append_left(lid)
+        append_right(rid)
+        append_out(mid)
+
+    has_nfc = cfg.get("normalizer") == {"type": "NFC"}
+    patterns: set[bytes] = set()
+    for entry in cfg.get("added_tokens") or ():
+        content = entry["content"]
+        patterns.add(content.encode("utf-8"))
+        if has_nfc and entry.get("normalized"):
+            nfc_content = unicodedata.normalize("NFC", content)
+            if nfc_content:
+                patterns.add(nfc_content.encode("utf-8"))
+
+    sorted_patterns = sorted(patterns)
+    added_offsets = array.array("I", [0])
+    chunks: list[bytes] = []
+    total = 0
+    for pat in sorted_patterns:
+        chunks.append(pat)
+        total += len(pat)
+        added_offsets.append(total)
+    return byte_ids, merge_left, merge_right, merge_out, b"".join(chunks), added_offsets
+
+
+class Encoder:
+    """Native single-threaded byte-level BPE encoder with per-document fallback to HF ``encode_batch_fast``."""
+
+    def __init__(
+        self,
+        backend_tokenizer: Any,
+        lib: ctypes.CDLL,
+        byte_ids: array.array,
+        merge_left: array.array,
+        merge_right: array.array,
+        merge_out: array.array,
+        added_data: bytes,
+        added_offsets: array.array,
+    ) -> None:
+        self._backend = backend_tokenizer
+        self._lib = lib
+        self._handle: int | None = None
+        self.total_docs = 0
+        self.fallback_docs = 0
+
+        c_byte_ids = (ctypes.c_int32 * 256).from_buffer(byte_ids)
+        n_merges = len(merge_left)
+        c_left = (ctypes.c_int32 * n_merges).from_buffer(merge_left) if n_merges else None
+        c_right = (ctypes.c_int32 * n_merges).from_buffer(merge_right) if n_merges else None
+        c_out = (ctypes.c_int32 * n_merges).from_buffer(merge_out) if n_merges else None
+
+        n_added = len(added_offsets) - 1
+        c_added_data = ctypes.cast(ctypes.c_char_p(added_data), ctypes.POINTER(ctypes.c_uint8)) if added_data else None
+        c_added_offsets = (ctypes.c_uint32 * len(added_offsets)).from_buffer(added_offsets) if n_added else None
+
+        handle = lib.halo_bpe_create(
+            c_byte_ids,
+            n_merges,
+            c_left,
+            c_right,
+            c_out,
+            n_added,
+            c_added_data,
+            c_added_offsets,
+        )
+        if not handle:
+            raise RuntimeError("halo_bpe_create failed to initialize native BPE encoder.")
+        self._handle = handle
+
+    def encode_batch(self, texts: list[str]) -> list[list[int]]:
+        """Encode ``texts`` matching ``backend_tokenizer.encode_batch_fast(texts, add_special_tokens=False)``."""
+        n_docs = len(texts)
+        if n_docs == 0:
+            return []
+        if self._handle is None:
+            raise RuntimeError("Encoder has been closed.")
+
+        encoded_docs = [t.encode("utf-8", "surrogatepass") for t in texts]
+        doc_offsets = array.array("Q", [0]) * (n_docs + 1)
+        pos = 0
+        for i, raw in enumerate(encoded_docs):
+            pos += len(raw)
+            doc_offsets[i + 1] = pos
+        joined = b"".join(encoded_docs)
+
+        token_offsets = array.array("Q", [0]) * (n_docs + 1)
+        fallback_flags = bytearray(n_docs)
+        out_ids_ptr = ctypes.POINTER(ctypes.c_int32)()
+        out_total_ids = ctypes.c_uint64(0)
+        out_num_fallbacks = ctypes.c_uint32(0)
+
+        c_data = ctypes.cast(ctypes.c_char_p(joined), ctypes.POINTER(ctypes.c_uint8)) if joined else None
+        c_doc_offsets = (ctypes.c_uint64 * (n_docs + 1)).from_buffer(doc_offsets)
+        c_tok_offsets = (ctypes.c_uint64 * (n_docs + 1)).from_buffer(token_offsets)
+        c_fb_flags = (ctypes.c_uint8 * n_docs).from_buffer(fallback_flags)
+
+        rc = self._lib.halo_bpe_encode_batch(
+            self._handle,
+            c_data,
+            c_doc_offsets,
+            n_docs,
+            ctypes.byref(out_ids_ptr),
+            ctypes.byref(out_total_ids),
+            c_tok_offsets,
+            c_fb_flags,
+            ctypes.byref(out_num_fallbacks),
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"halo_bpe_encode_batch failed with code {rc} "
+                "(native BPE encoder out of memory or invalid batch arguments)."
+            )
+
+        total_ids = out_total_ids.value
+        n_fallbacks = out_num_fallbacks.value
+        self.total_docs += n_docs
+        self.fallback_docs += n_fallbacks
+
+        if total_ids > 0:
+            ptr_addr = ctypes.cast(out_ids_ptr, ctypes.c_void_p).value
+            if ptr_addr is None:
+                raise RuntimeError("halo_bpe_encode_batch returned null output buffer with non-zero tokens.")
+            raw_mv = memoryview((ctypes.c_uint8 * (total_ids * 4)).from_address(ptr_addr))
+            byte_mv = raw_mv.cast("B")
+            mv = byte_mv.cast("i")
+            try:
+                result = [mv[token_offsets[i] : token_offsets[i + 1]].tolist() for i in range(n_docs)]
+            finally:
+                mv.release()
+                byte_mv.release()
+                raw_mv.release()
+        else:
+            result = [[] for _ in range(n_docs)]
+
+        if n_fallbacks > 0:
+            fb_indices = [i for i, flag in enumerate(fallback_flags) if flag]
+            fb_texts = [texts[i] for i in fb_indices]
+            fb_encodings = self._backend.encode_batch_fast(fb_texts, add_special_tokens=False)
+            for idx, enc in zip(fb_indices, fb_encodings, strict=True):
+                result[idx] = enc.ids
+
+        return result
+
+    def reset_stats(self) -> None:
+        """Reset document and fallback counters."""
+        self.total_docs = 0
+        self.fallback_docs = 0
+
+    def close(self) -> None:
+        """Release the underlying native encoder handle."""
+        if self._handle is not None:
+            self._lib.halo_bpe_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+
+def _build_probe_texts(cfg: dict[str, Any]) -> list[str]:
+    probes = list(_PROBE_TEXTS)
+    added = [entry["content"] for entry in (cfg.get("added_tokens") or ()) if isinstance(entry.get("content"), str)]
+    if added:
+        probes.append(" text between ".join(added[:_MAX_SPECIAL_PROBES]))
+        probes.append(added[0])
+    return probes
+
+
+def _verify_parity_probe(encoder: Encoder, backend_tokenizer: Any, probes: list[str], name: str) -> None:
+    """Raise ValueError if ``encoder`` disagrees with ``backend_tokenizer.encode_batch_fast`` on any probe."""
+    expected = [enc.ids for enc in backend_tokenizer.encode_batch_fast(probes, add_special_tokens=False)]
+    actual = encoder.encode_batch(probes)
+    for text, exp_ids, act_ids in zip(probes, expected, actual, strict=True):
+        if exp_ids != act_ids:
+            raise ValueError(
+                f"Native BPE Encoder diverges from backend_tokenizer.encode_batch_fast ({name}) "
+                f"on probe {text[:60]!r}: expected {exp_ids[:12]} (len {len(exp_ids)}), "
+                f"got {act_ids[:12]} (len {len(act_ids)})."
+            )
+    encoder.reset_stats()
+
+
+def _resolve_tokenizer_key(tokenizer: Any) -> tuple[str, str] | None:
+    """Return ``(sha256_key, serialized_json)`` for an eligible fast tokenizer, or None."""
+    if not isinstance(tokenizer, PreTrainedTokenizerFast):
+        logger.debug(
+            "Native BPE encoder unsupported for tokenizer: not a PreTrainedTokenizerFast (%s)",
+            type(tokenizer).__name__,
+        )
+        return None
+    if type(tokenizer).__call__ is not PreTrainedTokenizerBase.__call__:
+        logger.debug(
+            "Native BPE encoder unsupported for tokenizer: custom tokenizer __call__ (%s)",
+            type(tokenizer).__name__,
+        )
+        return None
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None or not hasattr(backend, "to_str") or not hasattr(backend, "encode_batch_fast"):
+        logger.debug(
+            "Native BPE encoder unsupported for tokenizer: missing fast backend_tokenizer with to_str and encode_batch_fast"
+        )
+        return None
+    serialized = backend.to_str()
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest(), serialized
+
+
+def _build_verified_encoder(tokenizer: Any, serialized: str, *, cache_dir: Path | None = None) -> Encoder | None:
+    cfg = json.loads(serialized)
+    reason = _find_unsupported_pipeline_reason(cfg)
+    if reason is not None:
+        logger.debug("Native BPE encoder unsupported for tokenizer: %s", reason)
+        return None
+
+    parsed = _parse_tables(cfg)
+    if isinstance(parsed, str):
+        logger.debug("Native BPE encoder unsupported for tokenizer: %s", parsed)
+        return None
+
+    lib = load_shared_library(cache_dir=cache_dir)
+    backend = tokenizer.backend_tokenizer
+    encoder = Encoder(backend, lib, *parsed)
+    probes = _build_probe_texts(cfg)
+    name = getattr(tokenizer, "name_or_path", type(tokenizer).__name__)
+    _verify_parity_probe(encoder, backend, probes, name)
+    return encoder
+
+
+def try_build(tokenizer: Any, *, cache_dir: Path | None = None) -> Encoder | None:
+    """Build a verified native BPE :class:`Encoder` for ``tokenizer``, or return None if its pipeline is unsupported."""
+    resolved = _resolve_tokenizer_key(tokenizer)
+    if resolved is None:
+        return None
+    _, serialized = resolved
+    return _build_verified_encoder(tokenizer, serialized, cache_dir=cache_dir)
+
+
+def resolve_cached_encoder_key(tokenizer: Any, *, cache_dir: Path | None = None) -> str | None:
+    """Build, probe, and cache a native BPE :class:`Encoder` for ``tokenizer``, returning its sha256 cache key or None.
+
+    Unsupported tokenizers return None at DEBUG. A missing compiler or shared-library build/load failure logs one
+    warning naming the cause and returns None so callers stay on the HF path. Parity-probe mismatches still raise.
+    """
+    resolved = _resolve_tokenizer_key(tokenizer)
+    if resolved is None:
+        return None
+    key, serialized = resolved
+    if key in _encoder_cache:
+        return key
+    t0 = time.perf_counter()
+    try:
+        encoder = _build_verified_encoder(tokenizer, serialized, cache_dir=cache_dir)
+    except NativeBuildError as exc:
+        warn_once(
+            logger,
+            _build_failure_warned,
+            str(exc),
+            "Native BPE encoder unavailable (%s); falling back to the HuggingFace tokenizer.",
+            exc,
+        )
+        return None
+    if encoder is None:
+        return None
+    _encoder_cache[key] = encoder
+    name = getattr(tokenizer, "name_or_path", type(tokenizer).__name__)
+    logger.info("Using native BPE encoder for %s (ready in %.2fs).", name, time.perf_counter() - t0)
+    return key
+
+
+def resolve_cached_encoder(key: str, tokenizer: Any, *, cache_dir: Path | None = None) -> Encoder | None:
+    """Return the cached native BPE :class:`Encoder` for ``key``, building lazily on a miss (e.g. spawn worker)."""
+    encoder = _encoder_cache.get(key)
+    if encoder is not None:
+        return encoder
+    built_key = resolve_cached_encoder_key(tokenizer, cache_dir=cache_dir)
+    if built_key is None:
+        return None
+    return _encoder_cache.get(built_key)
