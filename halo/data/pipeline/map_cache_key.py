@@ -34,6 +34,10 @@ _SCALAR_TYPES = (str, int, float, bool, type(None))
 # Per-call state a fast tokenizer's serialized backend carries (any call with ``truncation=``/``padding=``
 # rewrites it): hashed, it would key on the last call and split the writer rank from its peers.
 _MUTABLE_BACKEND_STATE_KEYS = ("padding", "truncation")
+# ``tokenizers`` serializes its backend JSON in fixed field order starting with version, truncation and padding.
+_BACKEND_STATE_PREFIX = '{"version":"1.0","truncation":'
+_BACKEND_PADDING_KEY = ',"padding":'
+_CANONICAL_BACKEND_STATE_PREFIX = '{"version":"1.0","truncation":null,"padding":null'
 
 _unfingerprintable_warned: set[tuple[str, str]] = set()
 
@@ -78,14 +82,35 @@ def _template_sig(chat_template: Any) -> str | None:
     return None
 
 
+def _canonical_backend_state(serialized: str) -> str | None:
+    """``serialized`` with its leading ``truncation`` and ``padding`` values set to ``null``, or ``None`` when
+    the JSON prefix does not match ``tokenizers``'s field order."""
+    if not serialized.startswith(_BACKEND_STATE_PREFIX):
+        return None
+    decoder = json.JSONDecoder()
+    try:
+        _, pos = decoder.raw_decode(serialized, len(_BACKEND_STATE_PREFIX))
+        if not serialized.startswith(_BACKEND_PADDING_KEY, pos):
+            return None
+        _, pos = decoder.raw_decode(serialized, pos + len(_BACKEND_PADDING_KEY))
+    except json.JSONDecodeError:
+        return None
+    return _CANONICAL_BACKEND_STATE_PREFIX + serialized[pos:]
+
+
 def _tokenizer_content_sig(val: Any) -> str | None:
-    """Content hash of what a tokenizer does to text: its fast backend's state minus the per-call keys, else its
-    vocab. ``None`` when neither is readable, warned once per type when reading raised: the ``name_or_path``
-    fallback then misses the cache on every resume leg and reuses it across a same-path content change."""
+    """Content hash of what a tokenizer does to text: its fast backend's state with per-call keys normalized,
+    else its vocab. ``None`` when neither is readable, warned once per type when reading raised: the
+    ``name_or_path`` fallback then misses the cache on every resume leg and reuses it across a same-path content
+    change."""
     try:
         backend = getattr(val, "backend_tokenizer", None)
         if backend is not None:
-            state = json.loads(backend.to_str())
+            serialized = backend.to_str()
+            canonical = _canonical_backend_state(serialized)
+            if canonical is not None:
+                return hashlib.md5(canonical.encode()).hexdigest()[:16]
+            state = json.loads(serialized)
             for key in _MUTABLE_BACKEND_STATE_KEYS:
                 state.pop(key, None)
             return hashlib.md5(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]
