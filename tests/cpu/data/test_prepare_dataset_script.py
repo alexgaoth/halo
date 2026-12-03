@@ -3,12 +3,14 @@
 ``main()`` in a fresh subprocess so the accelerate singleton starts unset. A ``--num_shards N`` publish must be
 what the sharded loader hands ``N`` DP ranks, every row exactly once."""
 
+import contextlib
 import json
 import os
 import signal
 import subprocess
 import sys
 import tempfile
+import types
 
 import pytest
 from datasets import Dataset, DatasetDict
@@ -352,6 +354,51 @@ def test_the_bake_leaves_no_map_cache_behind_and_stores_no_full_sequence_labels(
         assert left == [], f"the bake left map caches behind: {left}"
         features = load_preprocessed_dataset(out)["train"].features
         assert set(features) == {"input_ids", "seq_lengths"}, features
+
+
+@pytest.mark.parametrize(
+    ("mode", "is_vlm", "tokenizer_backend", "should_warm"),
+    [
+        ("text", False, "hf", True),
+        ("chat", False, "hf", False),
+        ("chat", True, "hf", False),
+        ("text", True, "hf", False),
+        ("text", False, "gigatoken", False),
+    ],
+    ids=["text-hf", "chat-hf", "vlm-chat", "vlm-text", "text-gigatoken"],
+)
+def test_warm_native_bpe_build_gate(tmp_path, monkeypatch, mode, is_vlm, tokenizer_backend, should_warm):
+    events: list[str] = []
+
+    @contextlib.contextmanager
+    def _fake_warm():
+        events.append("warm_enter")
+        try:
+            yield
+        finally:
+            events.append("warm_exit")
+
+    msgs = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]
+    ds = DatasetDict({"train": Dataset.from_dict({"text": ["hi"], "prompt": [msgs]})})
+    monkeypatch.setattr(prepare_dataset_tool, "PartialState", lambda: types.SimpleNamespace(num_processes=1))
+    monkeypatch.setattr(prepare_dataset_tool, "warm_native_bpe_build", _fake_warm)
+    monkeypatch.setattr(prepare_dataset_tool, "load_tokenizer", lambda c: events.append("load_tokenizer") or object())
+    monkeypatch.setattr(prepare_dataset_tool, "load_vlm_processor", lambda c: events.append("load_vlm") or object())
+    monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", lambda a: events.append("load_dataset") or ds)
+    monkeypatch.setattr(prepare_dataset_tool, "bake", lambda *a, **k: events.append("bake"))
+    monkeypatch.setattr(prepare_dataset_tool, "publish_local_output", lambda s, d: None)
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+
+    args = prepare_dataset_tool.PrepareDatasetArguments(input=str(tmp_path / "raw"), output=str(tmp_path / "out"))
+    config = PreprocessingConfig(
+        model_name_or_path="dummy-model", mode=mode, is_vlm=is_vlm, tokenizer_backend=tokenizer_backend
+    )
+    prepare_dataset_tool.run_dataset_preparation(args, config)
+
+    if should_warm:
+        assert events == ["warm_enter", "load_tokenizer", "load_dataset", "bake", "warm_exit"]
+    else:
+        assert "warm_enter" not in events and "warm_exit" not in events and "bake" in events
 
 
 if __name__ == "__main__":

@@ -7,7 +7,9 @@ from __future__ import annotations
 import concurrent.futures
 import copy
 import logging
+import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -18,9 +20,12 @@ from halo.data.bpe import encoder as bpe_encoder
 from halo.data.bpe.encoder import (
     QWEN2_PATTERN,
     Encoder,
+    NativeBuildError,
     build_shared_library,
+    load_shared_library,
     supports_fast_batch_encode,
     try_build,
+    warm_native_bpe_build,
 )
 
 _EOS = "<|im_end|>"
@@ -391,6 +396,53 @@ def test_qwen25_cached_tokenizer_parity_and_fallbacks(cached_qwen25_tokenizer):
     assert enc.encode_batch(fallback_docs) == _hf_ids(cached_qwen25_tokenizer, fallback_docs)
     assert enc.fallback_docs == len(fallback_docs)
     enc.close()
+
+
+def test_warm_native_bpe_build_overlaps_and_matches_cold(tmp_path, caplog):
+    cold_dir = tmp_path / "cold"
+    t0 = time.perf_counter()
+    cold_so = build_shared_library(cold_dir)
+    cold_s = time.perf_counter() - t0
+
+    warm_dir = tmp_path / "warm"
+    with caplog.at_level(logging.INFO, logger="halo.data.bpe.encoder"), warm_native_bpe_build(warm_dir):
+        handle = bpe_encoder._warm_build
+        assert handle is not None
+        handle[0].wait(timeout=30)
+        t1 = time.perf_counter()
+        warm_so = build_shared_library(warm_dir)
+        wait_s = time.perf_counter() - t1
+
+    assert warm_so.name == cold_so.name and warm_so.is_file()
+    assert not list(warm_dir.glob("*.tmp.so")) and bpe_encoder._warm_build is None
+    assert wait_s < cold_s * 0.5, f"expected overlapped wait ({wait_s:.3f}s) << cold build ({cold_s:.3f}s)"
+    assert any("overlapped" in rec.message and "waited" in rec.message for rec in caplog.records)
+    assert load_shared_library(warm_dir) is not None
+
+
+def test_warm_native_bpe_build_unused_cleans_child_and_temp(tmp_path):
+    cache_dir = tmp_path / "unused"
+    with warm_native_bpe_build(cache_dir):
+        handle = bpe_encoder._warm_build
+        assert handle is not None
+        proc, tmp_so, _, _ = handle
+
+    assert proc.poll() is not None
+    with pytest.raises(ProcessLookupError):
+        os.kill(proc.pid, 0)
+    assert not tmp_so.exists() and not list(cache_dir.glob("*.so"))
+    assert bpe_encoder._warm_build is None
+
+
+def test_warm_native_bpe_build_failing_compile_raises_with_stderr(tmp_path, monkeypatch):
+    cache_dir = tmp_path / "broken"
+    monkeypatch.setattr(bpe_encoder, "_COMPILE_FLAGS", ("-O3", "-std=c++17", "-shared", "-fPIC", "-fhalo-bad-flag"))
+    with warm_native_bpe_build(cache_dir):
+        assert bpe_encoder._warm_build is not None
+        with pytest.raises(NativeBuildError, match="fhalo-bad-flag"):
+            build_shared_library(cache_dir)
+
+    assert not list(cache_dir.glob("*.so")) and bpe_encoder._warm_build is None
 
 
 if __name__ == "__main__":

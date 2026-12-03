@@ -267,19 +267,18 @@ serialized.
 
 Each tokenize, filter, label and pack step writes a full copy of the corpus. In `--mode text`, tokenization runs in
 batches, drops rejected rows inside the map instead of a separate filter pass, and omits `attention_mask` when
-`--pack_sequences` is set.
-
-For unmodified fast tokenizers on the Qwen2 byte-level BPE pipeline (`NFC` or null normalizer, Qwen2 regex split with
-`ByteLevel`, plain BPE; `halo/data/bpe/encoder.py`), the batched text path uses a native C++ encoder. It compiles with
-`g++` at first use into `$XDG_CACHE_HOME` or `$TMPDIR` and verifies parity against the HF backend. Documents with added
-tokens or non-NFC-inert codepoints fall back per document to HF, and a missing or failing `g++` build warns once and
-keeps the HF path.
-
-The tool writes these intermediate copies to a
+`--pack_sequences` is set. The tool writes these intermediate copies to a
 scratch directory under `HF_DATASETS_CACHE`, removed when the bake ends, so peak disk there is those
 copies, plus the baked dataset for an S3 or Hub output. The directory is named after `--output`, so a rerun to the same
 output first removes the copies a killed bake left there. Completion-only labels are stored at the integer
 width of `input_ids` (`int32`).
+
+For unmodified fast tokenizers on the Qwen2 byte-level BPE pipeline (`NFC` or null normalizer, Qwen2 regex split with
+`ByteLevel`, plain BPE; `halo/data/bpe/encoder.py`), the batched text path uses a native C++ encoder. On a non-VLM
+`--mode text` bake with the `hf` backend, `warm_native_bpe_build` starts the `g++` build into `$XDG_CACHE_HOME` or
+`$TMPDIR` while the tokenizer and dataset load, and `build_shared_library` collects the result (or compiles lazily on
+other paths) before verifying parity against the HF backend. Documents with added tokens or non-NFC-inert codepoints
+fall back per document to HF, and a missing or failing `g++` build warns once and keeps the HF path.
 
 When `multiprocess` uses the `fork` start method, multi-worker maps hand workers the callable through fork memory with
 no pickle payload (`_PickledOnceCallable`, `halo/data/pipeline/coordinated_map.py`). Under `spawn` or `forkserver`, the
