@@ -204,6 +204,11 @@ The map/filter runs on one rank per filesystem scope and the rest read its cache
 the store joins and the never-nest rule are on
 [Filesystem Handling](../data/filesystem-handling.md#coordination-primitives).
 
+Multi-worker coordinated maps hand workers the callable through fork memory with no pickle payload when `multiprocess`
+uses `fork`, and pickle it once per map under other start methods. On a disk-backed `Dataset` with more than one worker
+and every source column removed, `coordinated_map(balance_column=...)` cuts byte-balanced contiguous worker shards
+([Dataset Preparation](../data/dataset-preparation.md#output-structure)).
+
 Whether a source is sharded at all is agreed across ranks (`is_sharded_dataset_across_ranks`, an all-reduce MAX). A
 per-rank S3 probe errs only toward "not sharded" on a credentials flake, and a split verdict would load
 different sizes on different ranks and hang the first collective.
