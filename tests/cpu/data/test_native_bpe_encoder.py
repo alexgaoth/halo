@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import concurrent.futures
 import copy
+import ctypes
+import json
 import logging
 import subprocess
 from pathlib import Path
@@ -16,7 +18,9 @@ from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 from halo.data.bpe import encoder as bpe_encoder
 from halo.data.bpe.encoder import (
+    O200K_PATTERN,
     QWEN2_PATTERN,
+    TEKKEN_PATTERN,
     Encoder,
     build_shared_library,
     supports_fast_batch_encode,
@@ -44,10 +48,11 @@ _ADVERSARIAL_FAST_TEXTS = [
     "a",
     "The quick brown fox jumps over the lazy dog.",
     "I'm you'll he's we've they're it'd wouldn't I'M YOU'LL HE'S WE'VE THEY'RE IT'D 's't're've'm'll'd",
-    " 's ''a 'r1 'l 'a 'sa 'reabc '",
+    " 's ''a 'r1 'l 'a 'sa 'reabc ' foo'ſ FOO'ſ 'ſ'ſ",
     "!abc abc\tabc\u00a0abc\rabc\nabc0abc—abc",
-    "0 1 23 4567890 0.12345 ²³ ١٢٣",
-    " !?  !? !?\r\n\n!!!\r\n\t!?—…“”",
+    "0 1 12 123 1234 12345 123456 1234567 0.12345 ²³ ١٢٣",
+    "ABcDef ABCdef aBCd ǅabc ǅABC AʰBC 中文ABC ABC中文",
+    " !?  !? !?\r\n\n!!!\r\n\t!?—…“” !/ !// !\n/ !\r\n//\n/! https://example.com/a/b\n/c",
     "   a  1 1   \t\t \u00a0\u00a0a\r a \n a   ",
     "hello\x00world\x00\x00end",
     "<div>not an added token</div> <a href='x'>1 < 2</a>",
@@ -210,9 +215,9 @@ def test_fallback_triggers_preserve_order_and_parity(synthetic_qwen2_tokenizer):
         "clean ascii document",
         "combining mark e\u0301 here",
         f"contains special {_SPECIAL} token",
-        "another clean doc with <div>html</div>",
+        "another clean doc with <div>html</div> and 'ſ contraction",
         f"contains added {_ADDED} token",
-        "long s contraction 'ſ here",
+        "angstrom sign \u212b normalizes under NFC",
         "hangul jamo \u1100\u1161 sequence",
         "final clean doc 🚀",
     ]
@@ -220,7 +225,7 @@ def test_fallback_triggers_preserve_order_and_parity(synthetic_qwen2_tokenizer):
     expected = _hf_ids(synthetic_qwen2_tokenizer, mixed)
     assert actual == expected
     assert enc.total_docs == len(mixed)
-    # Docs 1 (combining), 2 (special), 4 (added), 5 (U+017F), 6 (Hangul Jamo) must fall back.
+    # Docs 1 (combining), 2 (special), 4 (added), 5 (U+212B non-NFC), 6 (Hangul Jamo) must fall back.
     assert enc.fallback_docs == 5
     enc.close()
 
@@ -239,7 +244,6 @@ def test_fallback_triggers_preserve_order_and_parity(synthetic_qwen2_tokenizer):
         ("bpe-byte-fallback", lambda: _make_qwen2_tokenizer(byte_fallback=True)),
         ("bpe-continuing-prefix", lambda: _make_qwen2_tokenizer(continuing_subword_prefix="##")),
         ("bpe-end-suffix", lambda: _make_qwen2_tokenizer(end_of_word_suffix="</w>")),
-        ("bpe-ignore-merges", lambda: _make_qwen2_tokenizer(ignore_merges=True)),
         ("bpe-unk-token", lambda: _make_qwen2_tokenizer(unk_token="<unk>")),
     ],
 )
@@ -385,12 +389,157 @@ def test_qwen25_cached_tokenizer_parity_and_fallbacks(cached_qwen25_tokenizer):
     fallback_docs = [
         "hello <|im_start|>user\nhi<|im_end|>",
         "cafe\u0301",
-        "archaic 'ſ contraction",
+        "angstrom \u212b sign",
         "hangul \u1100\u1161",
     ]
     assert enc.encode_batch(fallback_docs) == _hf_ids(cached_qwen25_tokenizer, fallback_docs)
     assert enc.fallback_docs == len(fallback_docs)
     enc.close()
+
+
+@pytest.mark.parametrize("pattern", [O200K_PATTERN, TEKKEN_PATTERN])
+@pytest.mark.parametrize("ignore_merges", [False, True])
+def test_o200k_and_tekken_synthetic_parity_and_fallbacks(pattern: str, ignore_merges: bool):
+    tokenizer = _make_qwen2_tokenizer(
+        use_nfc=False,
+        pattern=pattern,
+        ignore_merges=ignore_merges,
+        with_added_tokens=True,
+    )
+    tokenizer.add_tokens(["[INST]", "[/INST]", "[TOOL_CALLS]"])
+    enc = try_build(tokenizer)
+    assert isinstance(enc, Encoder)
+
+    # With normalizer=None, combining marks, U+017F, and Hangul Jamo stay on the native fast path.
+    fast_texts = [
+        *_ADVERSARIAL_FAST_TEXTS,
+        "A\u0301BC A\u0301B\u0301 A\u0301B\u0301c \u0301AB \u0301\u0301A \u0301ABC \u0301\u0301ABC \u0301a",
+        "AʰaʰB ǅ\u0301AB A\u0301's A\u0301'\u017f \u0301's \u0301'S \u0301'\u017f",
+        " \u0301 \u0301ABC !\u0301 !\u0301ABC !!\u0301!\r\n/ \r\u0301 \n\u0301 1\u0301",
+        "foo's FOO'S foo'\u017f FOO'\u017f foo're foo'RE foo've foo'll foo'd foo'm foo't foo'\u017fa",
+        "arr[i] < arr[j] and [0, 1] != <tag> (not added tokens)",
+        "hangul \u1100\u1161 and cafe\u0301 and \u212b",
+    ]
+    expected = _hf_ids(tokenizer, fast_texts)
+    assert enc.encode_batch(fast_texts) == expected
+    assert enc.fallback_docs == 0
+    # Second pass exercises the word cache.
+    assert enc.encode_batch(fast_texts) == expected
+
+    # Added tokens across both '<' and '[' first bytes trigger per-document fallback and match HF.
+    enc.reset_stats()
+    mixed = [
+        "clean fast doc",
+        f"has {_SPECIAL} special",
+        "has [INST] bracket added token",
+        "has [not_added] and <not_added>",
+        "ends with [/INST]",
+    ]
+    assert enc.encode_batch(mixed) == _hf_ids(tokenizer, mixed)
+    assert enc.fallback_docs == 3
+    enc.close()
+
+
+def test_ignore_merges_prefers_direct_vocab_before_merges_and_2byte_fast_path():
+    """Verify ignore_merges=True emits whole-piece vocab IDs before BPE and the 2-byte merge fast path,
+    skips non-ByteLevel vocab keys cleanly, and falls through to normal BPE when absent from vocab."""
+    alphabet = pre_tokenizers.ByteLevel.alphabet()
+    vocab = {ch: idx for idx, ch in enumerate(alphabet)}
+    # 2-byte piece in vocab WITHOUT any merge rule (would split into 2 byte tokens if vocab lookup were skipped).
+    vocab["xy"] = len(vocab)
+    # 3-byte piece in vocab WITH only a partial merge ("a","b") so BPE would emit [ab, c], while ignore_merges emits [abc].
+    vocab["ab"] = len(vocab)
+    vocab["abc"] = len(vocab)
+    # Multi-byte piece in vocab with NO merge path at all, plus one longer than the 128-byte word cache limit.
+    vocab["directword"] = len(vocab)
+    long_vocab_word = "longvocabpiece" * 10  # 140 bytes > kCacheMaxWordLen (128)
+    vocab[long_vocab_word] = len(vocab)
+    # Piece built only via merges (NOT directly in vocab as a whole): "cd" + "ef" -> [cd, ef].
+    vocab["cd"] = len(vocab)
+    vocab["ef"] = len(vocab)
+    # Non-ByteLevel key in vocab (e.g. a raw special/Unicode string) must be ignored without rejecting the pipeline.
+    vocab["\u2603snowman"] = len(vocab)
+
+    merges = [("a", "b"), ("c", "d"), ("e", "f")]
+    backend = Tokenizer(models.BPE(vocab=vocab, merges=merges, ignore_merges=True))
+    backend.normalizer = None
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(O200K_PATTERN), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    backend.decoder = decoders.ByteLevel()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+
+    enc = try_build(tokenizer)
+    assert isinstance(enc, Encoder)
+    texts = [
+        "xy",
+        "abc",
+        "directword",
+        long_vocab_word,
+        "cdef",
+        f"xy directword cdef abc {long_vocab_word}",
+        "directword" * 3,
+    ]
+    actual = enc.encode_batch(texts)
+    expected = _hf_ids(tokenizer, texts)
+    assert actual == expected
+    assert actual[0] == [vocab["xy"]]
+    assert actual[1] == [vocab["abc"]]
+    assert actual[2] == [vocab["directword"]]
+    assert actual[3] == [vocab[long_vocab_word]]
+    assert actual[4] == [vocab["cd"], vocab["ef"]]
+    assert enc.fallback_docs == 0
+    enc.close()
+
+    # Contrast: with ignore_merges=False on the same vocab+merges, "xy" splits and "abc" merges to [ab, c].
+    backend_no_ig = Tokenizer(models.BPE(vocab=vocab, merges=merges, ignore_merges=False))
+    backend_no_ig.normalizer = None
+    backend_no_ig.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(O200K_PATTERN), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    backend_no_ig.decoder = decoders.ByteLevel()
+    tok_no_ig = PreTrainedTokenizerFast(tokenizer_object=backend_no_ig)
+    enc_no_ig = try_build(tok_no_ig)
+    assert isinstance(enc_no_ig, Encoder)
+    assert enc_no_ig.encode_batch(["xy", "abc", "directword"]) == _hf_ids(tok_no_ig, ["xy", "abc", "directword"])
+    assert enc_no_ig.encode_batch(["xy", "abc"]) == [[vocab["x"], vocab["y"]], [vocab["ab"], vocab["c"]]]
+    enc_no_ig.close()
+
+
+def test_malformed_ignore_merges_rejected(synthetic_qwen2_tokenizer):
+    cfg = json.loads(synthetic_qwen2_tokenizer.backend_tokenizer.to_str())
+    cfg["model"]["ignore_merges"] = "yes"
+    reason = bpe_encoder._find_unsupported_pipeline_reason(cfg)
+    assert reason is not None
+    assert "ignore_merges" in reason
+
+
+def test_invalid_utf8_bytes_trigger_fallback_in_cpp():
+    """Invalid UTF-8 byte sequences are rejected by decode_utf8 and flag per-document fallback cleanly."""
+    lib = bpe_encoder.load_shared_library()
+    for scanner_mode in (bpe_encoder.SCANNER_QWEN2, bpe_encoder.SCANNER_O200K, bpe_encoder.SCANNER_TEKKEN):
+        for bad in (b"\xff", b"\xc0\xaf", b"\xed\xa0\x80", b"hello\x80world", b"\xf4\x90\x80\x80"):
+            c_data = ctypes.cast(ctypes.c_char_p(bad), ctypes.POINTER(ctypes.c_uint8))
+            out_offsets = ctypes.POINTER(ctypes.c_uint32)()
+            out_num = ctypes.c_uint32(0)
+            out_fb = ctypes.c_uint8(0)
+            rc = lib.halo_bpe_scan_debug(
+                scanner_mode,
+                0,
+                c_data,
+                len(bad),
+                ctypes.byref(out_offsets),
+                ctypes.byref(out_num),
+                ctypes.byref(out_fb),
+            )
+            assert rc == 0
+            assert out_fb.value == 1, f"Expected fallback for {bad!r} in mode {scanner_mode}"
 
 
 if __name__ == "__main__":

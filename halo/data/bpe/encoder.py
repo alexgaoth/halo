@@ -1,5 +1,5 @@
 """Native C++ byte-level BPE encoder for allowlisted HuggingFace fast tokenizers, compiled lazily
-into a content-hashed cache with per-document fallback to HF for non-NFC-inert text and added tokens."""
+into a content-hashed cache with per-document fallback to HF for added tokens and non-NFC-inert text."""
 
 from __future__ import annotations
 
@@ -23,20 +23,42 @@ from halo.log import warn_once
 
 logger = logging.getLogger(__name__)
 
+SCANNER_QWEN2 = 0
+SCANNER_O200K = 1
+SCANNER_TEKKEN = 2
+
 QWEN2_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|"
     r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
+O200K_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+    r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+TEKKEN_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|"
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|"
+    r"\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+_PATTERN_TO_SCANNER_MODE: dict[str, int] = {
+    QWEN2_PATTERN: SCANNER_QWEN2,
+    O200K_PATTERN: SCANNER_O200K,
+    TEKKEN_PATTERN: SCANNER_TEKKEN,
+}
 
 _COMPILE_FLAGS: tuple[str, ...] = ("-O3", "-std=c++17", "-shared", "-fPIC")
 _MAX_SPECIAL_PROBES = 8
+_UINT32_MAX = 0xFFFFFFFF
 _PROBE_TEXTS: tuple[str, ...] = (
     "",
     "The quick brown fox jumps over the lazy dog. 12345",
     "I'm sure you'll see he's got what we've and they're doing, it'd be I'M YOU'LL HE'S WE'VE THEY'RE IT'D 's't're've'm'll'd",
-    " 's ''a 'r1 'l 'a 'sa 'reabc 'ſ",
-    "a1b23c 0 9999999999 0.12345",
-    " !? !! !?\r\n\n  !? \t!? \r\n \n \r\n\r\n   trailing   spaces   ",
+    " 's ''a 'r1 'l 'a 'sa 'reabc 'ſ foo's FOO'S foo'ſ FOO'ſ foo'RE 'ſ'ſ",
+    "ABcDef GHIjkl UPPER ONLY ǅTitle ǅabc AʰBC 中文ABC ABC中文",
+    "A\u0301BC A\u0301B\u0301c \u0301ABC \u0301a \u0301's \u0301'ſ !!\u0301! !!\u0301/\r\n/!",
+    "a1b23c 0 1 12 123 1234 12345 123456 1234567 9999999999 0.12345",
+    " !? !! !?\r\n\n  !? \t!? !\n/ !\r\n//\n/! https://example.com/a/b\n/c \r\n \n \r\n\r\n   trailing   spaces   ",
     "  a   b\t\tc\n\nd\r\re   ",
     "Ünïcodé — em—dashes… “quotes” and emoji 🚀🔥 日本語 한국어 العربية",
     "e\u0301 combining mark and \u1100\u1161 hangul jamo",
@@ -75,7 +97,16 @@ def _gpt2_byte_to_unicode() -> list[str]:
     return table
 
 
+def _gpt2_unicode_to_latin1_table(byte_to_unicode: tuple[str, ...]) -> dict[int, int]:
+    """Translation table mapping the 256 GPT-2 ByteLevel chars to Latin-1 bytes and all other 0..255 chars past 255."""
+    table: dict[int, int] = {cp: 0x200 for cp in range(256)}
+    for byte, ch in enumerate(byte_to_unicode):
+        table[ord(ch)] = byte
+    return table
+
+
 _GPT2_BYTE_TO_UNICODE: tuple[str, ...] = tuple(_gpt2_byte_to_unicode())
+_GPT2_TO_LATIN1_TABLE: dict[int, int] = _gpt2_unicode_to_latin1_table(_GPT2_BYTE_TO_UNICODE)
 
 
 def _resolve_cache_dir() -> Path:
@@ -101,10 +132,17 @@ def _resolve_compiler_version() -> str:
 
 def _configure_lib_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.halo_bpe_create.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
         ctypes.POINTER(ctypes.c_int32),
         ctypes.c_uint32,
         ctypes.POINTER(ctypes.c_int32),
         ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint32),
         ctypes.POINTER(ctypes.c_int32),
         ctypes.c_uint32,
         ctypes.POINTER(ctypes.c_uint8),
@@ -129,6 +167,8 @@ def _configure_lib_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.halo_bpe_encode_batch.restype = ctypes.c_int
 
     lib.halo_bpe_scan_debug.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_uint8,
         ctypes.POINTER(ctypes.c_uint8),
         ctypes.c_uint32,
         ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32)),
@@ -231,10 +271,12 @@ def _find_unsupported_pipeline_reason(cfg: dict[str, Any]) -> str | None:
         return f"expected 2 pretokenizers in Sequence, got {pretokenizers!r}"
 
     split_cfg, byte_cfg = pretokenizers
+    pattern = split_cfg.get("pattern") if isinstance(split_cfg, dict) else None
+    regex_str = pattern.get("Regex") if isinstance(pattern, dict) and set(pattern) == {"Regex"} else None
     if (
         not isinstance(split_cfg, dict)
         or split_cfg.get("type") != "Split"
-        or split_cfg.get("pattern") != {"Regex": QWEN2_PATTERN}
+        or regex_str not in _PATTERN_TO_SCANNER_MODE
         or split_cfg.get("behavior") != "Isolated"
         or split_cfg.get("invert") is not False
     ):
@@ -259,8 +301,9 @@ def _find_unsupported_pipeline_reason(cfg: dict[str, Any]) -> str | None:
         return f"non-empty continuing_subword_prefix {model.get('continuing_subword_prefix')!r}"
     if model.get("end_of_word_suffix") not in ("", None):
         return f"non-empty end_of_word_suffix {model.get('end_of_word_suffix')!r}"
-    if model.get("ignore_merges", False) is not False:
-        return "BPE ignore_merges is enabled"
+    ignore_merges = model.get("ignore_merges", False)
+    if not isinstance(ignore_merges, bool):
+        return f"malformed BPE ignore_merges {ignore_merges!r}"
     if model.get("unk_token") is not None:
         return f"non-null BPE unk_token {model.get('unk_token')!r}"
 
@@ -284,9 +327,30 @@ def _find_unsupported_pipeline_reason(cfg: dict[str, Any]) -> str | None:
 
 def _parse_tables(
     cfg: dict[str, Any],
-) -> tuple[array.array, array.array, array.array, array.array, bytes, array.array] | str:
-    """Extract byte token IDs, BPE merge ID triples, and added-token UTF-8 patterns from tokenizer JSON."""
+) -> (
+    tuple[
+        int,
+        bool,
+        bool,
+        array.array,
+        array.array,
+        array.array,
+        array.array,
+        bytes,
+        array.array,
+        array.array,
+        bytes,
+        array.array,
+    ]
+    | str
+):
+    """Extract scanner config, byte IDs, BPE merge triples, ignore-merges vocab table, and added-token patterns."""
+    regex_str = cfg["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"]
+    scanner_mode = _PATTERN_TO_SCANNER_MODE[regex_str]
+    has_nfc = cfg.get("normalizer") == {"type": "NFC"}
+
     model = cfg["model"]
+    ignore_merges = bool(model.get("ignore_merges", False))
     vocab: dict[str, int] = model["vocab"]
     vocab_get = vocab.get
     byte_ids = array.array("i", (vocab[ch] for ch in _GPT2_BYTE_TO_UNICODE))
@@ -318,7 +382,31 @@ def _parse_tables(
         append_right(rid)
         append_out(mid)
 
-    has_nfc = cfg.get("normalizer") == {"type": "NFC"}
+    vocab_offsets = array.array("I", [0])
+    vocab_ids = array.array("i")
+    vocab_chunks: list[bytes] = []
+    if ignore_merges:
+        to_latin1 = _GPT2_TO_LATIN1_TABLE
+        append_voff = vocab_offsets.append
+        append_vid = vocab_ids.append
+        append_vchunk = vocab_chunks.append
+        vocab_total = 0
+        for key, tok_id in vocab.items():
+            # Skip empty and 1-byte entries (byte_token_ids handles 1-byte pieces directly) and non-ByteLevel keys.
+            if len(key) <= 1:
+                continue
+            try:
+                raw = key.translate(to_latin1).encode("latin-1")
+            except UnicodeEncodeError:
+                continue
+            vocab_total += len(raw)
+            if vocab_total > _UINT32_MAX:
+                return "vocab byte payload exceeds uint32 offset limit"
+            append_vchunk(raw)
+            append_voff(vocab_total)
+            append_vid(tok_id)
+    vocab_data = b"".join(vocab_chunks)
+
     patterns: set[bytes] = set()
     for entry in cfg.get("added_tokens") or ():
         content = entry["content"]
@@ -336,7 +424,20 @@ def _parse_tables(
         chunks.append(pat)
         total += len(pat)
         added_offsets.append(total)
-    return byte_ids, merge_left, merge_right, merge_out, b"".join(chunks), added_offsets
+    return (
+        scanner_mode,
+        has_nfc,
+        ignore_merges,
+        byte_ids,
+        merge_left,
+        merge_right,
+        merge_out,
+        vocab_data,
+        vocab_offsets,
+        vocab_ids,
+        b"".join(chunks),
+        added_offsets,
+    )
 
 
 class Encoder:
@@ -346,10 +447,16 @@ class Encoder:
         self,
         backend_tokenizer: Any,
         lib: ctypes.CDLL,
+        scanner_mode: int,
+        has_nfc: bool,
+        ignore_merges: bool,
         byte_ids: array.array,
         merge_left: array.array,
         merge_right: array.array,
         merge_out: array.array,
+        vocab_data: bytes,
+        vocab_offsets: array.array,
+        vocab_ids: array.array,
         added_data: bytes,
         added_offsets: array.array,
     ) -> None:
@@ -365,16 +472,28 @@ class Encoder:
         c_right = (ctypes.c_int32 * n_merges).from_buffer(merge_right) if n_merges else None
         c_out = (ctypes.c_int32 * n_merges).from_buffer(merge_out) if n_merges else None
 
+        n_vocab = len(vocab_ids)
+        c_vocab_data = ctypes.cast(ctypes.c_char_p(vocab_data), ctypes.POINTER(ctypes.c_uint8)) if vocab_data else None
+        c_vocab_offsets = (ctypes.c_uint32 * len(vocab_offsets)).from_buffer(vocab_offsets) if n_vocab else None
+        c_vocab_ids = (ctypes.c_int32 * n_vocab).from_buffer(vocab_ids) if n_vocab else None
+
         n_added = len(added_offsets) - 1
         c_added_data = ctypes.cast(ctypes.c_char_p(added_data), ctypes.POINTER(ctypes.c_uint8)) if added_data else None
         c_added_offsets = (ctypes.c_uint32 * len(added_offsets)).from_buffer(added_offsets) if n_added else None
 
         handle = lib.halo_bpe_create(
+            scanner_mode,
+            int(has_nfc),
+            int(ignore_merges),
             c_byte_ids,
             n_merges,
             c_left,
             c_right,
             c_out,
+            n_vocab,
+            c_vocab_data,
+            c_vocab_offsets,
+            c_vocab_ids,
             n_added,
             c_added_data,
             c_added_offsets,
