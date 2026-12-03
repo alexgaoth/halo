@@ -132,145 +132,20 @@ def _compute_nfc_inert_set() -> set[int]:
     return inert
 
 
-def _reference_scan_piece(s: str, pos: int, cls_table: list[int]) -> int | None:
-    """Exact Python mirror of C++ ``scan_next_piece``; returns end index or None on fallback."""
-    n = len(s)
-    ch0 = s[pos]
-    cp0 = ord(ch0)
-    cls0 = cls_table[cp0]
-    if cls0 == CP_FALLBACK:
-        return None
-
-    # Alt 1: (?i:'s|'t|'re|'ve|'m|'ll|'d) for ASCII
-    if cp0 == 0x27 and pos + 2 <= n:
-        c1 = s[pos + 1].lower()
-        if ord(s[pos + 1]) < 0x80 and c1 in ("s", "t", "m", "d"):
-            return pos + 2
-        if pos + 3 <= n and ord(s[pos + 1]) < 0x80 and ord(s[pos + 2]) < 0x80:
-            two = c1 + s[pos + 2].lower()
-            if two in ("re", "ve", "ll"):
-                return pos + 3
-
-    # Alt 2a: \p{L}+
-    if cls0 == CP_LETTER:
-        p = pos + 1
-        while p < n:
-            c = cls_table[ord(s[p])]
-            if c == CP_FALLBACK:
-                return None
-            if c != CP_LETTER:
-                break
-            p += 1
-        return p
-
-    # Alt 3: \p{N}
-    if cls0 == CP_NUMBER:
-        return pos + 1
-
-    # Alt 2b: [^\r\n\p{L}\p{N}]\p{L}+
-    p1 = pos + 1
-    cls1 = CP_FALLBACK
-    have_c1 = False
-    if cp0 not in (0x0D, 0x0A) and p1 < n:
-        cls1 = cls_table[ord(s[p1])]
-        if cls1 == CP_FALLBACK:
-            return None
-        have_c1 = True
-        if cls1 == CP_LETTER:
-            p = p1 + 1
-            while p < n:
-                c = cls_table[ord(s[p])]
-                if c == CP_FALLBACK:
-                    return None
-                if c != CP_LETTER:
-                    break
-                p += 1
-            return p
-
-    # Alt 4:  ?[^\s\p{L}\p{N}]+[\r\n]*
-    if cls0 == CP_OTHER or (cp0 == 0x20 and have_c1 and cls1 == CP_OTHER):
-        p = p1 if cls0 == CP_OTHER else p1 + 1
-        while p < n:
-            c = cls_table[ord(s[p])]
-            if c == CP_FALLBACK:
-                return None
-            if c != CP_OTHER:
-                break
-            p += 1
-        while p < n and s[p] in ("\r", "\n"):
-            p += 1
-        return p
-
-    # Alt 5/6/7: whitespace
-    ws_end = p1
-    prev_ws_start = pos
-    last_rn_end = p1 if cp0 in (0x0D, 0x0A) else 0
-    if have_c1:
-        if cls1 == CP_SPACE:
-            prev_ws_start = p1
-            ws_end = p1 + 1
-            if s[p1] in ("\r", "\n"):
-                last_rn_end = ws_end
-            while ws_end < n:
-                c = cls_table[ord(s[ws_end])]
-                if c == CP_FALLBACK:
-                    return None
-                if c != CP_SPACE:
-                    break
-                prev_ws_start = ws_end
-                ws_end += 1
-                if s[prev_ws_start] in ("\r", "\n"):
-                    last_rn_end = ws_end
-    else:
-        while ws_end < n:
-            c = cls_table[ord(s[ws_end])]
-            if c == CP_FALLBACK:
-                return None
-            if c != CP_SPACE:
-                break
-            prev_ws_start = ws_end
-            ws_end += 1
-            if s[prev_ws_start] in ("\r", "\n"):
-                last_rn_end = ws_end
-
-    if last_rn_end > pos:
-        return last_rn_end
-    if ws_end == n:
-        return ws_end
-    if prev_ws_start > pos:
-        return prev_ws_start
-    return ws_end
-
-
-def _reference_scan(s: str, cls_table: list[int]) -> list[str] | None:
-    out: list[str] = []
-    pos = 0
-    n = len(s)
-    while pos < n:
-        nxt = _reference_scan_piece(s, pos, cls_table)
-        if nxt is None:
-            return None
-        out.append(s[pos:nxt])
-        pos = nxt
-    return out
-
-
 def _verify_all_codepoints(
     cls_table: list[int],
-    *,
-    cpp_lib: ctypes.CDLL | None = None,
+    cpp_lib: ctypes.CDLL,
 ) -> tuple[int, list[tuple[int, str, list[str], list[str]]]]:
-    """Verify every fast-set codepoint in contexts covering all 7 Qwen2 regex alternatives.
+    """Verify the compiled C++ scanner over all 1,112,064 scalars in contexts covering all 7 Qwen2 regex alternatives.
 
     Returns ``(checked_count, disagreements)``. Uses ``"0"`` (\\p{N}) as an exact isolation barrier
-    between snippets to batch over all 1,112,064 scalar values in seconds, plus individual EOF
-    checks for all whitespace codepoints.
+    between snippets to batch over all scalar values in seconds, plus individual EOF checks for all
+    whitespace codepoints.
     """
     splitter = pre_tokenizers.Split(tokenizers.Regex(QWEN2_PATTERN), "isolated", False)
     disagreements: list[tuple[int, str, list[str], list[str]]] = []
 
     def _cpp_scan(s: str) -> list[str] | None:
-        assert cpp_lib is not None
         raw = s.encode("utf-8")
         c_data = ctypes.cast(ctypes.c_char_p(raw), ctypes.POINTER(ctypes.c_uint8)) if raw else None
         out_offsets = ctypes.POINTER(ctypes.c_uint32)()
@@ -291,12 +166,6 @@ def _verify_all_codepoints(
         offs = [out_offsets[i] for i in range(n + 1)]
         return [raw[offs[i] : offs[i + 1]].decode("utf-8") for i in range(n)]
 
-    # Context templates exercising all 7 alternatives for every codepoint `c`:
-    #   Alt 1 (contractions): 'c, 'ca, 'ce, 'rc, 'vc, 'cl, 'lc
-    #   Alt 2 (letters + optional prefix): !ca, ca, ac, \rc, \nc, " ca"
-    #   Alt 3 (single digits): cc
-    #   Alt 4 (punct runs + optional space + trailing \r\n): " c!\r\n", !c!\n, "  c!"
-    #   Alt 5/6/7 (whitespace runs): " ca", "c a", "c\n", "  c  a"
     context_builders = (
         ("standalone", lambda ch: ch),
         ("apos_1", lambda ch: "'" + ch),
@@ -331,22 +200,19 @@ def _verify_all_codepoints(
                 continue
             joined = "0" + "0".join(builder(chr(cp)) for cp in chunk) + "0"
             hf_pieces = [p for p, _ in splitter.pre_tokenize_str(joined)]
-            ref_pieces = _reference_scan(joined, cls_table)
-            cpp_pieces = _cpp_scan(joined) if cpp_lib is not None else ref_pieces
-            if ref_pieces != hf_pieces or cpp_pieces != hf_pieces:
-                # Narrow down to exact disagreeing codepoint(s) in this chunk
+            cpp_pieces = _cpp_scan(joined)
+            if cpp_pieces != hf_pieces:
                 for cp in chunk:
                     if cp in bad_cps:
                         continue
                     sample = builder(chr(cp))
                     hf_one = [p for p, _ in splitter.pre_tokenize_str(sample)]
-                    ref_one = _reference_scan(sample, cls_table)
-                    cpp_one = _cpp_scan(sample) if cpp_lib is not None else ref_one
-                    if ref_one != hf_one or cpp_one != hf_one:
+                    cpp_one = _cpp_scan(sample)
+                    if cpp_one != hf_one:
                         bad_cps.add(cp)
                         disagreements.append((cp, ctx_name, hf_one, cpp_one or []))
 
-    # Also test '0' itself and EOF whitespace behavior individually for all space codepoints + ASCII
+    # Also test '0' itself and EOF whitespace behavior individually for all space codepoints + ASCII.
     individual_cps = sorted({ord("0"), *range(128), *(cp for cp in fast_cps if cls_table[cp] == CP_SPACE)})
     for cp in individual_cps:
         if cp in bad_cps or cls_table[cp] == CP_FALLBACK:
@@ -362,9 +228,8 @@ def _verify_all_codepoints(
             *((name, fn(ch)) for name, fn in context_builders),
         ):
             hf_one = [p for p, _ in splitter.pre_tokenize_str(sample)]
-            ref_one = _reference_scan(sample, cls_table)
-            cpp_one = _cpp_scan(sample) if cpp_lib is not None else ref_one
-            if ref_one != hf_one or cpp_one != hf_one:
+            cpp_one = _cpp_scan(sample)
+            if cpp_one != hf_one:
                 bad_cps.add(cp)
                 disagreements.append((cp, ctx_name, hf_one, cpp_one or []))
                 break
@@ -426,7 +291,7 @@ def _render_header(ranges: list[tuple[int, int, int]], tok_version: str, fast_co
     row: list[str] = []
     for lo, hi, cls in ranges:
         row.append(f"{{0x{lo:X}u, 0x{hi:X}u, {_CLASS_NAMES[cls]}}}")
-        if len(row) == 3:
+        if len(row) == 8:
             lines.append("    " + ", ".join(row) + ",")
             row = []
     if row:
@@ -483,22 +348,6 @@ def main() -> int:
     cls_table, stats = build_classification_table()
     print(f"Probed tokenizers {tokenizers.__version__} in {time.perf_counter() - t0:.2f}s: {stats}")
 
-    t1 = time.perf_counter()
-    checked, disagreements = _verify_all_codepoints(cls_table)
-    print(
-        f"Reference scanner verification: checked={checked} scalars, "
-        f"disagreements={len(disagreements)} in {time.perf_counter() - t1:.2f}s"
-    )
-    if disagreements:
-        for cp, ctx, hf_p, our_p in disagreements[:20]:
-            print(f"  DISAGREE U+{cp:04X} ({ctx}): hf={hf_p!r} vs ours={our_p!r}")
-        for cp, _, _, _ in disagreements:
-            cls_table[cp] = CP_FALLBACK
-        checked2, remaining = _verify_all_codepoints(cls_table)
-        print(f"After moving {len(disagreements)} codepoints to fallback: remaining={len(remaining)} ({checked2})")
-        if remaining:
-            return 1
-
     ranges = _compress_ranges(cls_table)
     fast_count = sum(1 for c in cls_table if c != CP_FALLBACK)
     header_text = _render_header(ranges, tokenizers.__version__, fast_count)
@@ -517,12 +366,12 @@ def main() -> int:
         )
 
     if args.verify_cpp:
-        t2 = time.perf_counter()
+        t1 = time.perf_counter()
         cpp_lib = load_shared_library()
-        checked_cpp, cpp_disagreements = _verify_all_codepoints(cls_table, cpp_lib=cpp_lib)
+        checked_cpp, cpp_disagreements = _verify_all_codepoints(cls_table, cpp_lib)
         print(
             f"Compiled C++ scanner verification: checked={checked_cpp} scalars, "
-            f"disagreements={len(cpp_disagreements)} in {time.perf_counter() - t2:.2f}s"
+            f"disagreements={len(cpp_disagreements)} in {time.perf_counter() - t1:.2f}s"
         )
         if cpp_disagreements:
             for cp, ctx, hf_p, our_p in cpp_disagreements[:20]:

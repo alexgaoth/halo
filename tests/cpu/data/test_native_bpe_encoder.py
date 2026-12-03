@@ -266,6 +266,37 @@ def test_custom_call_subclass_rejected(synthetic_qwen2_tokenizer):
     assert try_build(tok) is None
 
 
+@pytest.mark.parametrize("bad_merge", [["", "a"], ["a", ""], " a", "a "])
+def test_empty_merge_half_rejected(synthetic_qwen2_tokenizer, bad_merge):
+    cfg = bpe_encoder.json.loads(synthetic_qwen2_tokenizer.backend_tokenizer.to_str())
+    cfg["model"]["vocab"][""] = len(cfg["model"]["vocab"])
+    cfg["model"]["merges"] = [bad_merge, *cfg["model"]["merges"]]
+    parsed = bpe_encoder._parse_tables(cfg)
+    assert isinstance(parsed, str)
+    assert "empty BPE merge half" in parsed
+
+
+def test_encode_batch_oom_or_error_raises_clearly(synthetic_qwen2_tokenizer, monkeypatch):
+    enc = try_build(synthetic_qwen2_tokenizer)
+    assert isinstance(enc, Encoder)
+    try:
+
+        class _FailingLib:
+            def halo_bpe_encode_batch(self, *args):
+                return -1
+
+            def halo_bpe_destroy(self, handle):
+                enc._lib.halo_bpe_destroy(handle)
+
+        orig_lib = enc._lib
+        monkeypatch.setattr(enc, "_lib", _FailingLib())
+        with pytest.raises(RuntimeError, match="out of memory"):
+            enc.encode_batch(["hello world"])
+        monkeypatch.setattr(enc, "_lib", orig_lib)
+    finally:
+        enc.close()
+
+
 def test_parity_probe_raises_loudly_on_mismatch(synthetic_qwen2_tokenizer, monkeypatch):
     orig = Encoder.encode_batch
 

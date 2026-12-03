@@ -12,11 +12,14 @@ import logging
 import os
 import subprocess
 import tempfile
+import time
 import unicodedata
 from pathlib import Path
 from typing import Any
 
 from transformers import PreTrainedTokenizerBase, PreTrainedTokenizerFast
+
+from halo.log import warn_once
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +47,13 @@ _PROBE_TEXTS: tuple[str, ...] = (
 
 # Process-local caches: lowercase per Halo mutable-module-state convention.
 _loaded_libs: dict[str, ctypes.CDLL] = {}
+_encoder_cache: dict[str, Encoder] = {}
 _compiler_version: str | None = None
+_build_failure_warned: set[str] = set()
+
+
+class NativeBuildError(RuntimeError):
+    """Raised when compiling or loading the native BPE shared library fails."""
 
 
 def _gpt2_byte_to_unicode() -> list[str]:
@@ -74,15 +83,18 @@ def _resolve_cache_dir() -> Path:
     return Path(base) / "halo_bpe_cache"
 
 
-def _get_compiler_version() -> str:
+def _resolve_compiler_version() -> str:
     global _compiler_version
     if _compiler_version is None:
-        proc = subprocess.run(
-            ["g++", "--version"],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        try:
+            proc = subprocess.run(
+                ["g++", "--version"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise NativeBuildError(f"g++ compiler unavailable: {exc}") from exc
         _compiler_version = proc.stdout.strip()
     return _compiler_version
 
@@ -133,7 +145,7 @@ def build_shared_library(cache_dir: Path | None = None) -> Path:
     src_cpp = src_dir / "bpe_encoder.cpp"
     src_hdr = src_dir / "unicode_tables.h"
 
-    compiler_ver = _get_compiler_version()
+    compiler_ver = _resolve_compiler_version()
     hasher = hashlib.sha256()
     hasher.update(src_cpp.read_bytes())
     hasher.update(b"\x00")
@@ -149,35 +161,40 @@ def build_shared_library(cache_dir: Path | None = None) -> Path:
     if target_so.is_file():
         return target_so
 
-    target_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = target_dir / f"bpe_encoder_{digest}.lock"
-    with open(lock_path, "a+b") as lock_file:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        try:
-            if target_so.is_file():
-                return target_so
-            tmp_so = target_dir / f"bpe_encoder_{digest}.{os.getpid()}.tmp.so"
-            cmd = [
-                "g++",
-                *_COMPILE_FLAGS,
-                "-I",
-                str(src_dir),
-                str(src_cpp),
-                "-o",
-                str(tmp_so),
-            ]
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = target_dir / f"bpe_encoder_{digest}.lock"
+        with open(lock_path, "a+b") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
-                proc = subprocess.run(cmd, capture_output=True, text=True)
-                if proc.returncode != 0:
-                    raise RuntimeError(
-                        f"Native BPE compilation failed (exit {proc.returncode}):\n{proc.stderr or proc.stdout}"
-                    )
-                os.replace(tmp_so, target_so)
-            except BaseException:
-                tmp_so.unlink(missing_ok=True)
-                raise
-        finally:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                if target_so.is_file():
+                    return target_so
+                tmp_so = target_dir / f"bpe_encoder_{digest}.{os.getpid()}.tmp.so"
+                cmd = [
+                    "g++",
+                    *_COMPILE_FLAGS,
+                    "-I",
+                    str(src_dir),
+                    str(src_cpp),
+                    "-o",
+                    str(tmp_so),
+                ]
+                try:
+                    t0 = time.perf_counter()
+                    proc = subprocess.run(cmd, capture_output=True, text=True)
+                    if proc.returncode != 0:
+                        raise NativeBuildError(
+                            f"Native BPE compilation failed (exit {proc.returncode}):\n{proc.stderr or proc.stdout}"
+                        )
+                    os.replace(tmp_so, target_so)
+                    logger.info("Compiled native BPE shared library in %.2fs.", time.perf_counter() - t0)
+                except BaseException:
+                    tmp_so.unlink(missing_ok=True)
+                    raise
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    except OSError as exc:
+        raise NativeBuildError(f"Native BPE build failed: {exc}") from exc
     return target_so
 
 
@@ -187,16 +204,15 @@ def load_shared_library(cache_dir: Path | None = None) -> ctypes.CDLL:
     key = str(so_path)
     lib = _loaded_libs.get(key)
     if lib is None:
-        lib = _configure_lib_signatures(ctypes.CDLL(key))
+        try:
+            lib = _configure_lib_signatures(ctypes.CDLL(key))
+        except OSError as exc:
+            raise NativeBuildError(f"Failed to load native BPE shared library {key}: {exc}") from exc
         _loaded_libs[key] = lib
     return lib
 
 
-def _reject_unsupported(reason: str) -> None:
-    logger.debug("Native BPE encoder unsupported for tokenizer: %s", reason)
-
-
-def _validate_pipeline_config(cfg: dict[str, Any]) -> str | None:
+def _find_unsupported_pipeline_reason(cfg: dict[str, Any]) -> str | None:
     """Return an error reason if ``cfg`` falls outside the exact supported allowlist, else None."""
     if cfg.get("padding") is not None:
         return "backend padding is enabled"
@@ -291,6 +307,8 @@ def _parse_tables(
             left, right = entry
         else:
             return f"malformed BPE merge entry {entry!r}"
+        if not left or not right:
+            return f"empty BPE merge half in {entry!r}"
         lid = vocab_get(left)
         rid = vocab_get(right)
         mid = vocab_get(left + right)
@@ -404,7 +422,10 @@ class Encoder:
             ctypes.byref(out_num_fallbacks),
         )
         if rc != 0:
-            raise RuntimeError(f"halo_bpe_encode_batch failed with exit code {rc}.")
+            raise RuntimeError(
+                f"halo_bpe_encode_batch failed with code {rc} "
+                "(native BPE encoder out of memory or invalid batch arguments)."
+            )
 
         total_ids = out_total_ids.value
         n_fallbacks = out_num_fallbacks.value
@@ -451,7 +472,7 @@ class Encoder:
         self.close()
 
 
-def _build_probe_texts(tokenizer: Any, cfg: dict[str, Any]) -> list[str]:
+def _build_probe_texts(cfg: dict[str, Any]) -> list[str]:
     probes = list(_PROBE_TEXTS)
     added = [entry["content"] for entry in (cfg.get("added_tokens") or ()) if isinstance(entry.get("content"), str)]
     if added:
@@ -474,33 +495,98 @@ def _verify_parity_probe(encoder: Encoder, backend_tokenizer: Any, probes: list[
     encoder.reset_stats()
 
 
-def try_build(tokenizer: Any, *, cache_dir: Path | None = None) -> Encoder | None:
-    """Build a verified native BPE :class:`Encoder` for ``tokenizer``, or return None if its pipeline is unsupported."""
+def _resolve_tokenizer_key(tokenizer: Any) -> tuple[str, str] | None:
+    """Return ``(sha256_key, serialized_json)`` for an eligible fast tokenizer, or None."""
     if not isinstance(tokenizer, PreTrainedTokenizerFast):
-        _reject_unsupported(f"not a PreTrainedTokenizerFast ({type(tokenizer).__name__})")
+        logger.debug(
+            "Native BPE encoder unsupported for tokenizer: not a PreTrainedTokenizerFast (%s)",
+            type(tokenizer).__name__,
+        )
         return None
     if type(tokenizer).__call__ is not PreTrainedTokenizerBase.__call__:
-        _reject_unsupported(f"custom tokenizer __call__ ({type(tokenizer).__name__})")
+        logger.debug(
+            "Native BPE encoder unsupported for tokenizer: custom tokenizer __call__ (%s)",
+            type(tokenizer).__name__,
+        )
         return None
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is None or not hasattr(backend, "to_str") or not hasattr(backend, "encode_batch_fast"):
-        _reject_unsupported("missing fast backend_tokenizer with to_str and encode_batch_fast")
+        logger.debug(
+            "Native BPE encoder unsupported for tokenizer: missing fast backend_tokenizer with to_str and encode_batch_fast"
+        )
         return None
+    serialized = backend.to_str()
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest(), serialized
 
-    cfg = json.loads(backend.to_str())
-    reason = _validate_pipeline_config(cfg)
+
+def _build_verified_encoder(tokenizer: Any, serialized: str, *, cache_dir: Path | None = None) -> Encoder | None:
+    cfg = json.loads(serialized)
+    reason = _find_unsupported_pipeline_reason(cfg)
     if reason is not None:
-        _reject_unsupported(reason)
+        logger.debug("Native BPE encoder unsupported for tokenizer: %s", reason)
         return None
 
     parsed = _parse_tables(cfg)
     if isinstance(parsed, str):
-        _reject_unsupported(parsed)
+        logger.debug("Native BPE encoder unsupported for tokenizer: %s", parsed)
         return None
 
     lib = load_shared_library(cache_dir=cache_dir)
+    backend = tokenizer.backend_tokenizer
     encoder = Encoder(backend, lib, *parsed)
-    probes = _build_probe_texts(tokenizer, cfg)
+    probes = _build_probe_texts(cfg)
     name = getattr(tokenizer, "name_or_path", type(tokenizer).__name__)
     _verify_parity_probe(encoder, backend, probes, name)
     return encoder
+
+
+def try_build(tokenizer: Any, *, cache_dir: Path | None = None) -> Encoder | None:
+    """Build a verified native BPE :class:`Encoder` for ``tokenizer``, or return None if its pipeline is unsupported."""
+    resolved = _resolve_tokenizer_key(tokenizer)
+    if resolved is None:
+        return None
+    _, serialized = resolved
+    return _build_verified_encoder(tokenizer, serialized, cache_dir=cache_dir)
+
+
+def resolve_cached_encoder_key(tokenizer: Any, *, cache_dir: Path | None = None) -> str | None:
+    """Build, probe, and cache a native BPE :class:`Encoder` for ``tokenizer``, returning its sha256 cache key or None.
+
+    Unsupported tokenizers return None at DEBUG. A missing compiler or shared-library build/load failure logs one
+    warning naming the cause and returns None so callers stay on the HF path. Parity-probe mismatches still raise.
+    """
+    resolved = _resolve_tokenizer_key(tokenizer)
+    if resolved is None:
+        return None
+    key, serialized = resolved
+    if key in _encoder_cache:
+        return key
+    t0 = time.perf_counter()
+    try:
+        encoder = _build_verified_encoder(tokenizer, serialized, cache_dir=cache_dir)
+    except NativeBuildError as exc:
+        warn_once(
+            logger,
+            _build_failure_warned,
+            str(exc),
+            "Native BPE encoder unavailable (%s); falling back to the HuggingFace tokenizer.",
+            exc,
+        )
+        return None
+    if encoder is None:
+        return None
+    _encoder_cache[key] = encoder
+    name = getattr(tokenizer, "name_or_path", type(tokenizer).__name__)
+    logger.info("Using native BPE encoder for %s (ready in %.2fs).", name, time.perf_counter() - t0)
+    return key
+
+
+def resolve_cached_encoder(key: str, tokenizer: Any, *, cache_dir: Path | None = None) -> Encoder | None:
+    """Return the cached native BPE :class:`Encoder` for ``key``, building lazily on a miss (e.g. spawn worker)."""
+    encoder = _encoder_cache.get(key)
+    if encoder is not None:
+        return encoder
+    built_key = resolve_cached_encoder_key(tokenizer, cache_dir=cache_dir)
+    if built_key is None:
+        return None
+    return _encoder_cache.get(built_key)

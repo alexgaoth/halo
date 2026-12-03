@@ -24,8 +24,11 @@ struct Buf {
 
     bool reserve(size_t need) {
         if (need <= cap) return true;
+        if (need > SIZE_MAX / sizeof(T)) return false;
         size_t ncap = cap ? cap : 64u;
-        while (ncap < need) ncap <<= 1;
+        while (ncap < need) {
+            ncap = (ncap <= (SIZE_MAX >> 1) / sizeof(T)) ? (ncap << 1) : need;
+        }
         T* p = static_cast<T*>(std::realloc(data, ncap * sizeof(T)));
         if (!p) return false;
         data = p;
@@ -180,6 +183,29 @@ static inline uint32_t match_contraction(const uint8_t* s, uint32_t pos, uint32_
     return 0u;
 }
 
+static inline bool scan_run(
+    const uint8_t* s, uint32_t& p, uint32_t end, uint8_t target_cls
+) {
+    while (p < end) {
+        uint8_t b = s[p];
+        if (__builtin_expect(b < 0x80u, 1)) {
+            uint8_t c = g_bmp_class[b];
+            if (c != target_cls) {
+                if (c == CP_FALLBACK) return false;
+                break;
+            }
+            ++p;
+        } else {
+            uint32_t cp = 0, clen = 0;
+            uint8_t c = 0;
+            if (!next_cp(s, p, end, cp, clen, c)) return false;
+            if (c != target_cls) break;
+            p += clen;
+        }
+    }
+    return true;
+}
+
 static inline bool scan_next_piece(
     const uint8_t* s, uint32_t pos, uint32_t end, uint32_t& piece_end
 ) {
@@ -199,23 +225,7 @@ static inline bool scan_next_piece(
     // Alt 2a: \p{L}+
     if (cls0 == CP_LETTER) {
         uint32_t p = pos + len0;
-        while (p < end) {
-            uint8_t b = s[p];
-            if (__builtin_expect(b < 0x80u, 1)) {
-                uint8_t c = g_bmp_class[b];
-                if (c != CP_LETTER) {
-                    if (c == CP_FALLBACK) return false;
-                    break;
-                }
-                ++p;
-            } else {
-                uint32_t cp = 0, clen = 0;
-                uint8_t c = 0;
-                if (!next_cp(s, p, end, cp, clen, c)) return false;
-                if (c != CP_LETTER) break;
-                p += clen;
-            }
-        }
+        if (!scan_run(s, p, end, CP_LETTER)) return false;
         piece_end = p;
         return true;
     }
@@ -236,23 +246,7 @@ static inline bool scan_next_piece(
         have_c1 = true;
         if (cls1 == CP_LETTER) {
             uint32_t p = p1 + len1;
-            while (p < end) {
-                uint8_t b = s[p];
-                if (__builtin_expect(b < 0x80u, 1)) {
-                    uint8_t c = g_bmp_class[b];
-                    if (c != CP_LETTER) {
-                        if (c == CP_FALLBACK) return false;
-                        break;
-                    }
-                    ++p;
-                } else {
-                    uint32_t cp = 0, clen = 0;
-                    uint8_t c = 0;
-                    if (!next_cp(s, p, end, cp, clen, c)) return false;
-                    if (c != CP_LETTER) break;
-                    p += clen;
-                }
-            }
+            if (!scan_run(s, p, end, CP_LETTER)) return false;
             piece_end = p;
             return true;
         }
@@ -261,23 +255,7 @@ static inline bool scan_next_piece(
     // Alt 4:  ?[^\s\p{L}\p{N}]+[\r\n]*
     if (cls0 == CP_OTHER || (cp0 == ' ' && have_c1 && cls1 == CP_OTHER)) {
         uint32_t p = (cls0 == CP_OTHER) ? p1 : (p1 + len1);
-        while (p < end) {
-            uint8_t b = s[p];
-            if (__builtin_expect(b < 0x80u, 1)) {
-                uint8_t c = g_bmp_class[b];
-                if (c != CP_OTHER) {
-                    if (c == CP_FALLBACK) return false;
-                    break;
-                }
-                ++p;
-            } else {
-                uint32_t cp = 0, clen = 0;
-                uint8_t c = 0;
-                if (!next_cp(s, p, end, cp, clen, c)) return false;
-                if (c != CP_OTHER) break;
-                p += clen;
-            }
-        }
+        if (!scan_run(s, p, end, CP_OTHER)) return false;
         while (p < end && (s[p] == '\r' || s[p] == '\n')) {
             ++p;
         }
@@ -289,31 +267,21 @@ static inline bool scan_next_piece(
     uint32_t ws_end = p1;
     uint32_t prev_ws_start = pos;
     uint32_t last_rn_end = (cp0 == '\r' || cp0 == '\n') ? p1 : 0u;
-    if (have_c1) {
-        if (cls1 == CP_SPACE) {
-            prev_ws_start = p1;
-            ws_end = p1 + len1;
-            if (cp1 == '\r' || cp1 == '\n') last_rn_end = ws_end;
-            while (ws_end < end) {
-                uint32_t cp = 0, clen = 0;
-                uint8_t c = 0;
-                if (!next_cp(s, ws_end, end, cp, clen, c)) return false;
-                if (c != CP_SPACE) break;
-                prev_ws_start = ws_end;
-                ws_end += clen;
-                if (cp == '\r' || cp == '\n') last_rn_end = ws_end;
-            }
-        }
-    } else {
-        while (ws_end < end) {
-            uint32_t cp = 0, clen = 0;
-            uint8_t c = 0;
-            if (!next_cp(s, ws_end, end, cp, clen, c)) return false;
-            if (c != CP_SPACE) break;
-            prev_ws_start = ws_end;
-            ws_end += clen;
-            if (cp == '\r' || cp == '\n') last_rn_end = ws_end;
-        }
+    bool scan_ws = !have_c1;
+    if (have_c1 && cls1 == CP_SPACE) {
+        prev_ws_start = p1;
+        ws_end = p1 + len1;
+        if (cp1 == '\r' || cp1 == '\n') last_rn_end = ws_end;
+        scan_ws = true;
+    }
+    while (scan_ws && ws_end < end) {
+        uint32_t cp = 0, clen = 0;
+        uint8_t c = 0;
+        if (!next_cp(s, ws_end, end, cp, clen, c)) return false;
+        if (c != CP_SPACE) break;
+        prev_ws_start = ws_end;
+        ws_end += clen;
+        if (cp == '\r' || cp == '\n') last_rn_end = ws_end;
     }
 
     if (last_rn_end > pos) {
@@ -412,6 +380,7 @@ struct BpeEncoder {
     Buf<uint32_t> scratch_prev;
     Buf<uint32_t> scratch_next;
     Buf<HeapItem> scratch_heap;
+    bool oom = false;
 
     ~BpeEncoder() {
         std::free(merge_table);
@@ -593,8 +562,11 @@ struct BpeEncoder {
         }
     }
 
-    inline void heap_push(const HeapItem& item) {
-        scratch_heap.push_back(item);
+    inline bool heap_push(const HeapItem& item) {
+        if (!scratch_heap.push_back(item)) {
+            oom = true;
+            return false;
+        }
         size_t i = scratch_heap.len - 1u;
         HeapItem* h = scratch_heap.data;
         while (i > 0u) {
@@ -605,6 +577,7 @@ struct BpeEncoder {
             h[i] = tmp;
             i = parent;
         }
+        return true;
     }
 
     inline HeapItem heap_pop() {
@@ -703,9 +676,10 @@ struct BpeEncoder {
     }
 
     void bpe_large(const uint8_t* ptr, uint32_t len) {
-        scratch_syms.resize(len);
-        scratch_prev.resize(len);
-        scratch_next.resize(len);
+        if (!scratch_syms.resize(len) || !scratch_prev.resize(len) || !scratch_next.resize(len)) {
+            oom = true;
+            return;
+        }
         scratch_heap.clear();
 
         int32_t* syms = scratch_syms.data;
@@ -721,7 +695,7 @@ struct BpeEncoder {
             uint32_t r = 0;
             int32_t m = 0;
             if (lookup_merge(syms[i], syms[i + 1u], r, m)) {
-                heap_push(HeapItem{r, i, syms[i], syms[i + 1u], m});
+                if (!heap_push(HeapItem{r, i, syms[i], syms[i + 1u], m})) return;
             }
         }
 
@@ -744,26 +718,29 @@ struct BpeEncoder {
                 uint32_t r = 0;
                 int32_t m = 0;
                 if (lookup_merge(syms[prv], top.merged_id, r, m)) {
-                    heap_push(HeapItem{r, prv, syms[prv], top.merged_id, m});
+                    if (!heap_push(HeapItem{r, prv, syms[prv], top.merged_id, m})) return;
                 }
             }
             if (nnxt != UINT32_MAX) {
                 uint32_t r = 0;
                 int32_t m = 0;
                 if (lookup_merge(top.merged_id, syms[nnxt], r, m)) {
-                    heap_push(HeapItem{r, pos, top.merged_id, syms[nnxt], m});
+                    if (!heap_push(HeapItem{r, pos, top.merged_id, syms[nnxt], m})) return;
                 }
             }
         }
 
         for (uint32_t i = 0; i != UINT32_MAX; i = nxt_arr[i]) {
-            out_ids.push_back(syms[i]);
+            if (!out_ids.push_back(syms[i])) {
+                oom = true;
+                return;
+            }
         }
     }
 
     inline void encode_piece(const uint8_t* ptr, uint32_t len) {
         if (len == 1u) {
-            out_ids.push_back(byte_token_ids[ptr[0]]);
+            if (!out_ids.push_back(byte_token_ids[ptr[0]])) oom = true;
             return;
         }
         if (len == 2u) {
@@ -772,10 +749,10 @@ struct BpeEncoder {
             uint32_t r = 0;
             int32_t m = 0;
             if (lookup_merge(b0, b1, r, m)) {
-                out_ids.push_back(m);
+                if (!out_ids.push_back(m)) oom = true;
             } else {
                 int32_t pair[2] = {b0, b1};
-                out_ids.append(pair, 2u);
+                if (!out_ids.append(pair, 2u)) oom = true;
             }
             return;
         }
@@ -790,7 +767,7 @@ struct BpeEncoder {
                 if (slot.hash_tag == 0u) break;
                 if (slot.hash_tag == tag && slot.key_len == len &&
                     std::memcmp(cache_keys.data + slot.key_off, ptr, len) == 0) {
-                    out_ids.append(cache_ids.data + slot.ids_off, slot.ids_len);
+                    if (!out_ids.append(cache_ids.data + slot.ids_off, slot.ids_len)) oom = true;
                     return;
                 }
                 idx = (idx + 1u) & kCacheMask;
@@ -801,17 +778,25 @@ struct BpeEncoder {
                 int32_t tmp[kSmallPieceLimit];
                 uint32_t n_out = 0;
                 bpe_small(ptr, len, tmp, n_out);
-                out_ids.append(tmp, n_out);
+                if (!out_ids.append(tmp, n_out)) {
+                    oom = true;
+                    return;
+                }
             } else {
                 bpe_large(ptr, len);
+                if (oom) return;
             }
 
             if (cache_entries < kCacheMaxEntries) {
                 uint32_t n_out = (uint32_t)(out_ids.len - before);
                 uint32_t key_off = (uint32_t)cache_keys.len;
                 uint32_t ids_off = (uint32_t)cache_ids.len;
-                cache_keys.append(ptr, len);
-                cache_ids.append(out_ids.data + before, n_out);
+                if (!cache_keys.append(ptr, len) || !cache_ids.append(out_ids.data + before, n_out)) {
+                    cache_keys.len = key_off;
+                    cache_ids.len = ids_off;
+                    oom = true;
+                    return;
+                }
                 cache_slots[idx] = CacheSlot{tag, key_off, ids_off, (uint16_t)len, (uint16_t)n_out};
                 ++cache_entries;
             }
@@ -834,6 +819,10 @@ struct BpeEncoder {
                 return false;
             }
             encode_piece(data + pos, piece_end - pos);
+            if (__builtin_expect(oom, 0)) {
+                out_ids.len = doc_start;
+                return false;
+            }
             pos = piece_end;
         }
         return true;
@@ -899,6 +888,7 @@ int halo_bpe_encode_batch(
         return -1;
     }
     BpeEncoder* enc = static_cast<BpeEncoder*>(handle);
+    enc->oom = false;
     enc->out_ids.clear();
 
     uint32_t n_fallbacks = 0;
@@ -913,6 +903,10 @@ int halo_bpe_encode_batch(
         } else if (dlen == 0u || enc->encode_doc(data + start, (uint32_t)dlen)) {
             out_fallback_flags[i] = 0u;
         } else {
+            if (enc->oom) {
+                enc->out_ids.clear();
+                return -1;
+            }
             out_fallback_flags[i] = 1u;
             ++n_fallbacks;
         }
@@ -934,7 +928,7 @@ int halo_bpe_scan_debug(
 ) {
     if (!out_piece_offsets || !out_num_pieces || !out_fallback) return -1;
     g_scan_offsets.clear();
-    g_scan_offsets.push_back(0u);
+    if (!g_scan_offsets.push_back(0u)) return -1;
     uint32_t pos = 0;
     while (pos < len) {
         uint32_t piece_end = 0;
@@ -944,7 +938,7 @@ int halo_bpe_scan_debug(
             *out_fallback = 1u;
             return 0;
         }
-        g_scan_offsets.push_back(piece_end);
+        if (!g_scan_offsets.push_back(piece_end)) return -1;
         pos = piece_end;
     }
     *out_piece_offsets = g_scan_offsets.data;
