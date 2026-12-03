@@ -257,6 +257,7 @@ def tokenize_dataset(
     if config.mode == "text":
         map_kwargs["batched"] = True
         map_kwargs["features"] = _TEXT_PACKED_FEATURES if config.pack_sequences else _TEXT_UNPACKED_FEATURES
+        map_kwargs["balance_column"] = config.text_field
     tokenized = coordinated_map(
         dataset,
         _row_processor(config, tokenizer, eos_token_ids),

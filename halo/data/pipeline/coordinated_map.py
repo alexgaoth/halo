@@ -18,6 +18,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict, load_from_disk
 from datasets import fingerprint as hf_fingerprint
+from datasets.formatting import get_formatter
+from datasets.formatting.formatting import LazyBatch
 from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _pack_bfd, _pack_wrapped
 
@@ -43,6 +45,11 @@ _scratch_cache_dir: str | None = None
 
 # The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
 _PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
+# ``Dataset.map`` kwargs the byte-balanced driver handles; anything else falls through to ``Dataset.map``.
+_BALANCED_MAP_KWARGS = frozenset(
+    {"batched", "batch_size", "features", "remove_columns", "fn_kwargs", "writer_batch_size"}
+)
+_BYTE_LENGTH_TYPES = (pa.types.is_string, pa.types.is_large_string, pa.types.is_binary, pa.types.is_large_binary)
 
 
 def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> pa.Table:
@@ -192,6 +199,110 @@ def _map_with_columns_by_split(
     )
 
 
+def _resolve_balanced_ranges(dataset: Dataset, column: str, num_proc: int) -> list[tuple[int, int]]:
+    """Contiguous ``[start, end)`` slices partitioning ``dataset`` into at most ``num_proc`` byte-balanced shards."""
+    n, num_shards = len(dataset), min(num_proc, len(dataset))
+    if num_shards <= 1:
+        return [(0, n)] if n else []
+    lengths = pc.fill_null(pc.binary_length(dataset.data.column(column)), 0).to_numpy(zero_copy_only=False)
+    if dataset._indices is not None:
+        lengths = lengths[dataset._indices.column("indices").to_numpy(zero_copy_only=False)]
+    prefix = np.concatenate(([0], np.cumsum(lengths, dtype=np.int64)))
+    total = int(prefix[-1])
+    if total == 0:
+        cuts = np.linspace(0, n, num_shards + 1, dtype=np.int64)[1:-1]
+    else:
+        targets = total * np.arange(1, num_shards) / num_shards
+        hi = np.minimum(np.searchsorted(prefix, targets, side="right"), n)
+        lo = np.maximum(hi - 1, 0)
+        cuts = np.where((targets - prefix[lo]) < (prefix[hi] - targets), lo, hi)
+    bounds = [0, *cuts.tolist(), n]
+    return [(s, e) for s, e in zip(bounds, bounds[1:], strict=False) if s < e]
+
+
+def _map_balanced_slices(
+    slices: dict[str, list[int]],
+    rows: Dataset,
+    map_fn: Callable,
+    batch_size: int | None,
+    keep_columns: list[str],
+    schema: pa.Schema | None,
+) -> pa.Table:
+    """Map each ``[start, end)`` slice of ``rows`` in ``batch_size``-row batches and return one Arrow table."""
+    tables: list[pa.Table] = []
+    formatter = get_formatter("python", features=rows.features)
+    for start, end in zip(slices["start"], slices["end"], strict=True):
+        step = batch_size or max(1, end - start)
+        for pos in range(start, end, step):
+            sub = rows[pos : min(pos + step, end)]
+            out = map_fn(LazyBatch(sub, formatter))
+            tbl = (
+                out
+                if isinstance(out, pa.Table)
+                else pa.Table.from_pydict(dict(out), schema=None if keep_columns else schema)
+            )
+            if keep_columns:
+                cols = {c: tbl.column(c) if c in tbl.column_names else sub.column(c) for c in keep_columns}
+                cols.update({c: tbl.column(c) for c in tbl.column_names if c not in cols})
+                tbl = pa.Table.from_arrays(list(cols.values()), names=list(cols))
+            tables.append(tbl.cast(schema) if schema is not None and tbl.schema != schema else tbl)
+    non_empty = [t for t in tables if t.num_rows > 0]
+    if non_empty:
+        return pa.concat_tables(non_empty)
+    return schema.empty_table() if schema is not None else (tables[0] if tables else pa.table({}))
+
+
+def _find_balanced_map_runner(
+    dataset: Dataset | DatasetDict,
+    fn: Callable,
+    desc: str | None,
+    num_proc: int,
+    cache_file_name: str,
+    balance_column: str | None,
+    op_kwargs: dict,
+) -> tuple[Callable, int] | None:
+    """``(run_fn, workers)`` for a byte-balanced driver map, or ``None`` to fall through to ``Dataset.map``."""
+    if not (
+        balance_column
+        and isinstance(dataset, Dataset)
+        and _maps_in_workers(num_proc)
+        and dataset.cache_files
+        and len(dataset)
+        and op_kwargs.get("batched")
+        and not inspect.iscoroutinefunction(fn)
+        and set(op_kwargs).issubset(_BALANCED_MAP_KWARGS)
+        and balance_column in dataset.column_names
+    ):
+        return None
+    remove = op_kwargs.get("remove_columns")
+    removed = {remove} if isinstance(remove, str) else set(remove or ())
+    col_type = dataset.data.column(balance_column).type
+    if not (removed.issubset(dataset.column_names) and any(check(col_type) for check in _BYTE_LENGTH_TYPES)):
+        return None
+    ranges = _resolve_balanced_ranges(dataset, balance_column, num_proc)
+    driver = Dataset.from_dict({"start": [s for s, _ in ranges], "end": [e for _, e in ranges]})
+    workers = max(1, min(num_proc, len(ranges)))
+    features, fn_kwargs = op_kwargs.get("features"), op_kwargs.get("fn_kwargs")
+    worker: Callable = functools.partial(
+        _map_balanced_slices,
+        rows=dataset.with_format("arrow"),
+        map_fn=functools.partial(fn, **fn_kwargs) if fn_kwargs else fn,
+        batch_size=op_kwargs.get("batch_size", _PACK_BATCH_ROWS),
+        keep_columns=[c for c in dataset.column_names if c not in removed],
+        schema=features.arrow_schema if features is not None else None,
+    )
+    if _maps_in_workers(workers):
+        worker = _PickledOnceCallable(worker, None, cache_file_name)
+    driver_kwargs = {
+        "batched": True,
+        "batch_size": 1,
+        "remove_columns": ["start", "end"],
+        "desc": desc,
+        **{k: op_kwargs[k] for k in ("features", "writer_batch_size") if op_kwargs.get(k) is not None},
+    }
+    return functools.partial(driver.map, worker, **driver_kwargs), workers
+
+
 def _cached_map_or_filter(
     operation: str,
     dataset: Dataset | DatasetDict,
@@ -200,6 +311,7 @@ def _cached_map_or_filter(
     num_proc: int,
     op_kwargs: dict,
     cache_key_extras: dict | None = None,
+    balance_column: str | None = None,
 ) -> Dataset | DatasetDict:
     """Shared body of the map and filter seams, so they cannot drift on which kwargs they refuse, which callables they
     reject or what enters the cache name."""
@@ -214,6 +326,19 @@ def _cached_map_or_filter(
         )
     reject_self_capturing_fn(fn, num_proc, operation_name)
     cache_file_name = map_cache_file_name(operation, fn, dataset, desc, op_kwargs, cache_key_extras=cache_key_extras)
+
+    if operation == "map":
+        balanced = _find_balanced_map_runner(dataset, fn, desc, num_proc, cache_file_name, balance_column, op_kwargs)
+        if balanced is not None:
+            run_fn, workers = balanced
+            return coordinated_dataset_operation(
+                run_fn,
+                dataset=dataset,
+                operation_name=operation_name,
+                num_proc=workers,
+                cache_file_name=cache_file_name,
+            )
+
     # Wrapped after the naming, which reads the bare callable's source and closure. A coroutine function stays bare:
     # datasets' map and filter pick their async path off the callable they are handed.
     if _maps_in_workers(num_proc) and not inspect.iscoroutinefunction(fn):
@@ -241,11 +366,16 @@ def coordinated_map(
     desc: str | None = None,
     num_proc: int = DATASET_NUM_PROC,
     cache_key_extras: dict | None = None,
+    *,
+    balance_column: str | None = None,
     **map_kwargs,
 ) -> Dataset | DatasetDict:
     """COLLECTIVE: a deterministically-cached ``dataset.map``; ``cache_key_extras`` keys the output-affecting tunables
-    the function's source and closure do not show."""
-    return _cached_map_or_filter("map", dataset, map_fn, desc, num_proc, map_kwargs, cache_key_extras)
+    the function's source and closure do not show, and ``balance_column`` shards a disk-backed batched ``Dataset``
+    map into byte-balanced contiguous worker slices."""
+    return _cached_map_or_filter(
+        "map", dataset, map_fn, desc, num_proc, map_kwargs, cache_key_extras, balance_column=balance_column
+    )
 
 
 def coordinated_filter(
