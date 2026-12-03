@@ -269,11 +269,12 @@ Each tokenize, filter, label and pack step writes a full copy of the corpus. In 
 batches, drops rejected rows inside the map instead of a separate filter pass, and omits `attention_mask` when
 `--pack_sequences` is set.
 
-For unmodified fast tokenizers on the Qwen2 byte-level BPE pipeline (`NFC` or null normalizer, Qwen2 regex split with
-`ByteLevel`, plain BPE; `halo/data/bpe/encoder.py`), the batched text path uses a native C++ encoder. It compiles with
-`g++` at first use into `$XDG_CACHE_HOME` or `$TMPDIR` and verifies parity against the HF backend. Documents with added
-tokens or non-NFC-inert codepoints fall back per document to HF, and a missing or failing `g++` build warns once and
-keeps the HF path.
+For unmodified fast tokenizers on the allowlisted byte-level BPE pipelines (`NFC` or null normalizer, Qwen2, o200k or
+tekken regex split with `ByteLevel`, plain BPE with optional `ignore_merges`; `halo/data/bpe/encoder.py`), the batched
+text path uses a native C++ encoder. It compiles with `g++` at first use into `$XDG_CACHE_HOME` or `$TMPDIR` and
+verifies parity against the HF backend. Documents with added tokens, or non-NFC-inert codepoints when an `NFC`
+normalizer is active, fall back per document to HF, and a missing or failing `g++` build warns once and keeps the HF
+path.
 
 The tool writes these intermediate copies to a
 scratch directory under `HF_DATASETS_CACHE`, removed when the bake ends, so peak disk there is those

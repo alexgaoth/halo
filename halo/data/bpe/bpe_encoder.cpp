@@ -6,12 +6,25 @@
 
 namespace {
 
+enum ScannerMode : uint32_t {
+    SCANNER_QWEN2 = 0u,
+    SCANNER_O200K = 1u,
+    SCANNER_TEKKEN = 2u,
+};
+
+enum ScanStatus : uint8_t {
+    SCAN_NO_MATCH = 0u,
+    SCAN_MATCH = 1u,
+    SCAN_FALLBACK = 2u,
+};
+
 constexpr uint32_t kCacheBits = 18;
 constexpr uint32_t kCacheSize = 1u << kCacheBits;
 constexpr uint32_t kCacheMask = kCacheSize - 1u;
 constexpr uint32_t kCacheMaxEntries = 160000u;
 constexpr uint32_t kCacheMaxWordLen = 128u;
 constexpr uint32_t kSmallPieceLimit = 64u;
+constexpr uint32_t kMaxMemchrFirstBytes = 4u;
 constexpr uint64_t kEmptyMergeKey = UINT64_MAX;
 
 template <typename T>
@@ -63,18 +76,18 @@ struct Buf {
 };
 
 uint8_t g_bmp_class[65536];
-uint32_t g_astral_start = UNICODE_FAST_RANGE_COUNT;
+uint32_t g_astral_start = UNICODE_RANGE_COUNT;
 
 __attribute__((constructor)) void init_unicode_tables() {
-    std::memset(g_bmp_class, CP_FALLBACK, sizeof(g_bmp_class));
-    g_astral_start = UNICODE_FAST_RANGE_COUNT;
-    for (uint32_t i = 0; i < UNICODE_FAST_RANGE_COUNT; ++i) {
-        const UnicodeRange& r = UNICODE_FAST_RANGES[i];
+    std::memset(g_bmp_class, CP_OTHER, sizeof(g_bmp_class));
+    g_astral_start = UNICODE_RANGE_COUNT;
+    for (uint32_t i = 0; i < UNICODE_RANGE_COUNT; ++i) {
+        const UnicodeRange& r = UNICODE_RANGES[i];
         if (r.lo < 65536u) {
             uint32_t hi = r.hi < 65536u ? r.hi : 65535u;
             std::memset(g_bmp_class + r.lo, r.cls, (size_t)(hi - r.lo + 1u));
         }
-        if (r.hi >= 65536u && g_astral_start == UNICODE_FAST_RANGE_COUNT) {
+        if (r.hi >= 65536u && g_astral_start == UNICODE_RANGE_COUNT) {
             g_astral_start = i;
         }
     }
@@ -82,10 +95,10 @@ __attribute__((constructor)) void init_unicode_tables() {
 
 static inline uint8_t classify_astral(uint32_t cp) {
     uint32_t lo = g_astral_start;
-    uint32_t hi = UNICODE_FAST_RANGE_COUNT;
+    uint32_t hi = UNICODE_RANGE_COUNT;
     while (lo < hi) {
         uint32_t mid = lo + ((hi - lo) >> 1);
-        const UnicodeRange& r = UNICODE_FAST_RANGES[mid];
+        const UnicodeRange& r = UNICODE_RANGES[mid];
         if (cp < r.lo) {
             hi = mid;
         } else if (cp > r.hi) {
@@ -94,7 +107,7 @@ static inline uint8_t classify_astral(uint32_t cp) {
             return r.cls;
         }
     }
-    return CP_FALLBACK;
+    return CP_OTHER;
 }
 
 static inline uint8_t classify_cp(uint32_t cp) {
@@ -152,18 +165,18 @@ static inline bool decode_utf8(
 }
 
 static inline bool next_cp(
-    const uint8_t* s, uint32_t pos, uint32_t end, uint32_t& cp, uint32_t& clen, uint8_t& cls
+    const uint8_t* s, uint32_t pos, uint32_t end, uint32_t& cp, uint32_t& clen, uint8_t& cls, bool has_nfc
 ) {
     uint8_t b0 = s[pos];
     if (__builtin_expect(b0 < 0x80u, 1)) {
         cp = b0;
         clen = 1u;
         cls = g_bmp_class[b0];
-        return cls != CP_FALLBACK;
+        return !has_nfc || (cls & BIT_NFC_INERT) != 0u;
     }
     if (!decode_utf8(s, pos, end, cp, clen)) return false;
     cls = classify_cp(cp);
-    return cls != CP_FALLBACK;
+    return !has_nfc || (cls & BIT_NFC_INERT) != 0u;
 }
 
 static inline uint8_t ascii_lower(uint8_t b) {
@@ -172,9 +185,12 @@ static inline uint8_t ascii_lower(uint8_t b) {
 
 static inline uint32_t match_contraction(const uint8_t* s, uint32_t pos, uint32_t end) {
     if (pos + 2u > end) return 0u;
-    uint8_t c1 = ascii_lower(s[pos + 1u]);
+    uint8_t b1 = s[pos + 1u];
+    uint8_t c1 = ascii_lower(b1);
     if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2u;
     if (pos + 3u <= end) {
+        // U+017F (LATIN SMALL LETTER LONG S, UTF-8 0xC5 0xBF) case-folds to 's' under (?i:...).
+        if (b1 == 0xC5u && s[pos + 2u] == 0xBFu) return 3u;
         uint8_t c2 = ascii_lower(s[pos + 2u]);
         if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
             return 3u;
@@ -184,91 +200,44 @@ static inline uint32_t match_contraction(const uint8_t* s, uint32_t pos, uint32_
 }
 
 static inline bool scan_run(
-    const uint8_t* s, uint32_t& p, uint32_t end, uint8_t target_cls
+    const uint8_t* s, uint32_t& p, uint32_t end, uint8_t target_bit, bool has_nfc
 ) {
     while (p < end) {
         uint8_t b = s[p];
         if (__builtin_expect(b < 0x80u, 1)) {
             uint8_t c = g_bmp_class[b];
-            if (c != target_cls) {
-                if (c == CP_FALLBACK) return false;
-                break;
-            }
+            if (has_nfc && !(c & BIT_NFC_INERT)) return false;
+            if (!(c & target_bit)) break;
             ++p;
         } else {
             uint32_t cp = 0, clen = 0;
             uint8_t c = 0;
-            if (!next_cp(s, p, end, cp, clen, c)) return false;
-            if (c != target_cls) break;
+            if (!next_cp(s, p, end, cp, clen, c, has_nfc)) return false;
+            if (!(c & target_bit)) break;
             p += clen;
         }
     }
     return true;
 }
 
-static inline bool scan_next_piece(
-    const uint8_t* s, uint32_t pos, uint32_t end, uint32_t& piece_end
+static inline bool scan_whitespace_piece(
+    const uint8_t* s,
+    uint32_t pos,
+    uint32_t p1,
+    uint32_t end,
+    uint32_t cp0,
+    bool have_c1,
+    uint32_t cp1,
+    uint32_t len1,
+    uint8_t cls1,
+    uint32_t& piece_end,
+    bool has_nfc
 ) {
-    uint32_t cp0 = 0, len0 = 0;
-    uint8_t cls0 = 0;
-    if (!next_cp(s, pos, end, cp0, len0, cls0)) return false;
-
-    // Alt 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
-    if (cp0 == '\'') {
-        uint32_t cl = match_contraction(s, pos, end);
-        if (cl > 0u) {
-            piece_end = pos + cl;
-            return true;
-        }
-    }
-
-    // Alt 2a: \p{L}+
-    if (cls0 == CP_LETTER) {
-        uint32_t p = pos + len0;
-        if (!scan_run(s, p, end, CP_LETTER)) return false;
-        piece_end = p;
-        return true;
-    }
-
-    // Alt 3: \p{N}
-    if (cls0 == CP_NUMBER) {
-        piece_end = pos + len0;
-        return true;
-    }
-
-    // Alt 2b: [^\r\n\p{L}\p{N}]\p{L}+
-    uint32_t p1 = pos + len0;
-    bool have_c1 = false;
-    uint32_t cp1 = 0, len1 = 0;
-    uint8_t cls1 = 0;
-    if (cp0 != '\r' && cp0 != '\n' && p1 < end) {
-        if (!next_cp(s, p1, end, cp1, len1, cls1)) return false;
-        have_c1 = true;
-        if (cls1 == CP_LETTER) {
-            uint32_t p = p1 + len1;
-            if (!scan_run(s, p, end, CP_LETTER)) return false;
-            piece_end = p;
-            return true;
-        }
-    }
-
-    // Alt 4:  ?[^\s\p{L}\p{N}]+[\r\n]*
-    if (cls0 == CP_OTHER || (cp0 == ' ' && have_c1 && cls1 == CP_OTHER)) {
-        uint32_t p = (cls0 == CP_OTHER) ? p1 : (p1 + len1);
-        if (!scan_run(s, p, end, CP_OTHER)) return false;
-        while (p < end && (s[p] == '\r' || s[p] == '\n')) {
-            ++p;
-        }
-        piece_end = p;
-        return true;
-    }
-
-    // Alt 5/6/7: whitespace
     uint32_t ws_end = p1;
     uint32_t prev_ws_start = pos;
     uint32_t last_rn_end = (cp0 == '\r' || cp0 == '\n') ? p1 : 0u;
     bool scan_ws = !have_c1;
-    if (have_c1 && cls1 == CP_SPACE) {
+    if (have_c1 && (cls1 & BIT_SPACE)) {
         prev_ws_start = p1;
         ws_end = p1 + len1;
         if (cp1 == '\r' || cp1 == '\n') last_rn_end = ws_end;
@@ -277,8 +246,8 @@ static inline bool scan_next_piece(
     while (scan_ws && ws_end < end) {
         uint32_t cp = 0, clen = 0;
         uint8_t c = 0;
-        if (!next_cp(s, ws_end, end, cp, clen, c)) return false;
-        if (c != CP_SPACE) break;
+        if (!next_cp(s, ws_end, end, cp, clen, c, has_nfc)) return false;
+        if (!(c & BIT_SPACE)) break;
         prev_ws_start = ws_end;
         ws_end += clen;
         if (cp == '\r' || cp == '\n') last_rn_end = ws_end;
@@ -294,6 +263,210 @@ static inline bool scan_next_piece(
         piece_end = ws_end;
     }
     return true;
+}
+
+static inline bool scan_next_piece_qwen2(
+    const uint8_t* s, uint32_t pos, uint32_t end, uint32_t& piece_end, bool has_nfc
+) {
+    uint32_t cp0 = 0, len0 = 0;
+    uint8_t cls0 = 0;
+    if (!next_cp(s, pos, end, cp0, len0, cls0, has_nfc)) return false;
+
+    // Alt 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+    if (cp0 == '\'') {
+        uint32_t cl = match_contraction(s, pos, end);
+        if (cl > 0u) {
+            piece_end = pos + cl;
+            return true;
+        }
+    }
+
+    // Alt 2a: \p{L}+
+    if (cls0 & BIT_L) {
+        uint32_t p = pos + len0;
+        if (!scan_run(s, p, end, BIT_L, has_nfc)) return false;
+        piece_end = p;
+        return true;
+    }
+
+    // Alt 3: \p{N}
+    if (cls0 & BIT_NUM) {
+        piece_end = pos + len0;
+        return true;
+    }
+
+    // Alt 2b: [^\r\n\p{L}\p{N}]\p{L}+
+    uint32_t p1 = pos + len0;
+    bool have_c1 = false;
+    uint32_t cp1 = 0, len1 = 0;
+    uint8_t cls1 = 0;
+    if (cp0 != '\r' && cp0 != '\n' && p1 < end) {
+        if (!next_cp(s, p1, end, cp1, len1, cls1, has_nfc)) return false;
+        have_c1 = true;
+        if (cls1 & BIT_L) {
+            uint32_t p = p1 + len1;
+            if (!scan_run(s, p, end, BIT_L, has_nfc)) return false;
+            piece_end = p;
+            return true;
+        }
+    }
+
+    // Alt 4:  ?[^\s\p{L}\p{N}]+[\r\n]*
+    if ((cls0 & BIT_PUNCT) || (cp0 == ' ' && have_c1 && (cls1 & BIT_PUNCT))) {
+        uint32_t p = (cls0 & BIT_PUNCT) ? p1 : (p1 + len1);
+        if (!scan_run(s, p, end, BIT_PUNCT, has_nfc)) return false;
+        while (p < end && (s[p] == '\r' || s[p] == '\n')) {
+            ++p;
+        }
+        piece_end = p;
+        return true;
+    }
+
+    // Alt 5/6/7: whitespace
+    return scan_whitespace_piece(s, pos, p1, end, cp0, have_c1, cp1, len1, cls1, piece_end, has_nfc);
+}
+
+static inline ScanStatus try_o200k_a_star_b_plus(
+    const uint8_t* s, uint32_t start, uint32_t end, uint32_t& out_end, uint32_t& out_a_end, bool has_nfc
+) {
+    uint32_t p = start;
+    uint32_t last_b_end = 0u;
+    while (p < end) {
+        uint32_t cp = 0, clen = 0;
+        uint8_t c = 0;
+        if (!next_cp(s, p, end, cp, clen, c, has_nfc)) return SCAN_FALLBACK;
+        if (c & BIT_A) {
+            p += clen;
+            if (c & BIT_B) last_b_end = p;
+        } else if (c & BIT_B) {
+            p += clen;
+            if (!scan_run(s, p, end, BIT_B, has_nfc)) return SCAN_FALLBACK;
+            out_end = p;
+            return SCAN_MATCH;
+        } else {
+            break;
+        }
+    }
+    if (last_b_end > 0u) {
+        // Greedy A* scanned to the end of the A run, then backtracked to the last char in A & B.
+        out_end = last_b_end;
+        return SCAN_MATCH;
+    }
+    out_a_end = p;
+    return SCAN_NO_MATCH;
+}
+
+template <bool AllowContraction, bool ThreeDigits>
+static inline bool scan_next_piece_o200k_family(
+    const uint8_t* s, uint32_t pos, uint32_t end, uint32_t& piece_end, bool has_nfc
+) {
+    uint32_t cp0 = 0, len0 = 0;
+    uint8_t cls0 = 0;
+    if (!next_cp(s, pos, end, cp0, len0, cls0, has_nfc)) return false;
+
+    uint32_t p1 = pos + len0;
+    bool is_pre0 = !(cls0 & (BIT_L | BIT_NUM)) && cp0 != '\r' && cp0 != '\n';
+
+    // Alt 1: [^\r\n\p{L}\p{N}]? A* B+ K?
+    // Alt 2: [^\r\n\p{L}\p{N}]? A+ B* K?
+    if (is_pre0) {
+        uint32_t m_end = 0u, a_end = p1;
+        ScanStatus st = try_o200k_a_star_b_plus(s, p1, end, m_end, a_end, has_nfc);
+        if (st == SCAN_FALLBACK) return false;
+        if (st == SCAN_MATCH) {
+            if constexpr (AllowContraction) {
+                if (m_end < end && s[m_end] == '\'') m_end += match_contraction(s, m_end, end);
+            }
+            piece_end = m_end;
+            return true;
+        }
+        // \p{M} is in both PRE and B: if taking PRE fails A* B+, PRE? backtracks to empty and B+ matches cp0.
+        if (cls0 & BIT_B) {
+            m_end = p1;
+            if constexpr (AllowContraction) {
+                if (m_end < end && s[m_end] == '\'') m_end += match_contraction(s, m_end, end);
+            }
+            piece_end = m_end;
+            return true;
+        }
+        // Alt 2 with PRE = cp0: p1 started with an all-(A \ B) run up to a_end.
+        if (a_end > p1) {
+            m_end = a_end;
+            if constexpr (AllowContraction) {
+                if (m_end < end && s[m_end] == '\'') m_end += match_contraction(s, m_end, end);
+            }
+            piece_end = m_end;
+            return true;
+        }
+    } else if (cls0 & (BIT_A | BIT_B)) {
+        uint32_t m_end = 0u, a_end = pos;
+        ScanStatus st = try_o200k_a_star_b_plus(s, pos, end, m_end, a_end, has_nfc);
+        if (st == SCAN_FALLBACK) return false;
+        if (st == SCAN_MATCH) {
+            if constexpr (AllowContraction) {
+                if (m_end < end && s[m_end] == '\'') m_end += match_contraction(s, m_end, end);
+            }
+            piece_end = m_end;
+            return true;
+        }
+        // Alt 2 without PRE: cls0 is in A \ B, so a_end > pos.
+        m_end = a_end;
+        if constexpr (AllowContraction) {
+            if (m_end < end && s[m_end] == '\'') m_end += match_contraction(s, m_end, end);
+        }
+        piece_end = m_end;
+        return true;
+    }
+
+    // Alt 3: \p{N}{1,3} (o200k) or \p{N} (tekken)
+    if (cls0 & BIT_NUM) {
+        uint32_t p = p1;
+        if constexpr (ThreeDigits) {
+            for (int cnt = 1; cnt < 3 && p < end; ++cnt) {
+                uint32_t cp = 0, clen = 0;
+                uint8_t c = 0;
+                if (!next_cp(s, p, end, cp, clen, c, has_nfc)) return false;
+                if (!(c & BIT_NUM)) break;
+                p += clen;
+            }
+        }
+        piece_end = p;
+        return true;
+    }
+
+    // Alt 4:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+    bool have_c1 = false;
+    uint32_t cp1 = 0, len1 = 0;
+    uint8_t cls1 = 0;
+    if (cp0 == ' ' && p1 < end) {
+        if (!next_cp(s, p1, end, cp1, len1, cls1, has_nfc)) return false;
+        have_c1 = true;
+    }
+    if ((cls0 & BIT_PUNCT) || (cp0 == ' ' && have_c1 && (cls1 & BIT_PUNCT))) {
+        uint32_t p = (cls0 & BIT_PUNCT) ? p1 : (p1 + len1);
+        if (!scan_run(s, p, end, BIT_PUNCT, has_nfc)) return false;
+        while (p < end && (s[p] == '\r' || s[p] == '\n' || s[p] == '/')) {
+            ++p;
+        }
+        piece_end = p;
+        return true;
+    }
+
+    // Alt 5/6/7: whitespace
+    return scan_whitespace_piece(s, pos, p1, end, cp0, have_c1, cp1, len1, cls1, piece_end, has_nfc);
+}
+
+template <uint32_t Mode>
+static inline bool scan_next_piece(
+    const uint8_t* s, uint32_t pos, uint32_t end, uint32_t& piece_end, bool has_nfc
+) {
+    if constexpr (Mode == SCANNER_QWEN2) {
+        return scan_next_piece_qwen2(s, pos, end, piece_end, has_nfc);
+    } else if constexpr (Mode == SCANNER_O200K) {
+        return scan_next_piece_o200k_family<true, true>(s, pos, end, piece_end, has_nfc);
+    } else {
+        return scan_next_piece_o200k_family<false, false>(s, pos, end, piece_end, has_nfc);
+    }
 }
 
 static inline uint64_t hash_pair(uint64_t key, uint32_t shift) {
@@ -323,6 +496,13 @@ struct MergeSlot {
     uint64_t key;
     uint32_t rank;
     int32_t merged_id;
+};
+
+struct VocabSlot {
+    uint32_t hash_tag;
+    uint32_t key_off;
+    uint32_t key_len;
+    int32_t token_id;
 };
 
 struct CacheSlot {
@@ -357,15 +537,23 @@ static inline bool heap_less(const HeapItem& a, const HeapItem& b) {
 }
 
 struct BpeEncoder {
+    uint32_t scanner_mode = SCANNER_QWEN2;
+    bool has_nfc = false;
+    bool ignore_merges = false;
+
     int32_t byte_token_ids[256];
 
     MergeSlot* merge_table = nullptr;
     uint32_t merge_mask = 0;
     uint32_t merge_shift = 60;
 
+    VocabSlot* vocab_table = nullptr;
+    uint32_t vocab_mask = 0;
+    Buf<uint8_t> vocab_keys;
+
     bool has_added = false;
     uint32_t distinct_first_bytes = 0;
-    uint8_t single_first_byte = 0;
+    uint8_t first_bytes[kMaxMemchrFirstBytes];
     int32_t root_next[256];
     Buf<TrieNode> trie_nodes;
     Buf<TrieEdge> trie_edges;
@@ -384,19 +572,32 @@ struct BpeEncoder {
 
     ~BpeEncoder() {
         std::free(merge_table);
+        std::free(vocab_table);
         std::free(cache_slots);
     }
 
     bool init(
+        uint32_t mode,
+        uint8_t nfc_flag,
+        uint8_t ignore_merges_flag,
         const int32_t* byte_ids,
         uint32_t num_merges,
         const int32_t* merge_left,
         const int32_t* merge_right,
         const int32_t* merge_out,
+        uint32_t num_vocab,
+        const uint8_t* vocab_data,
+        const uint32_t* vocab_offsets,
+        const int32_t* vocab_ids,
         uint32_t num_added,
         const uint8_t* added_data,
         const uint32_t* added_offsets
     ) {
+        if (mode > SCANNER_TEKKEN) return false;
+        if (num_merges > (1u << 28) || num_vocab > (1u << 28)) return false;
+        scanner_mode = mode;
+        has_nfc = nfc_flag != 0u;
+        ignore_merges = ignore_merges_flag != 0u;
         std::memcpy(byte_token_ids, byte_ids, sizeof(byte_token_ids));
 
         uint32_t bits = 4;
@@ -422,6 +623,7 @@ struct BpeEncoder {
             }
         }
 
+        if (!build_vocab_table(num_vocab, vocab_data, vocab_offsets, vocab_ids)) return false;
         if (!build_added_trie(num_added, added_data, added_offsets)) return false;
 
         cache_slots = static_cast<CacheSlot*>(std::calloc(kCacheSize, sizeof(CacheSlot)));
@@ -430,6 +632,69 @@ struct BpeEncoder {
         if (!cache_ids.reserve(1u << 19)) return false;
         if (!out_ids.reserve(1u << 20)) return false;
         return true;
+    }
+
+    bool build_vocab_table(
+        uint32_t num_vocab,
+        const uint8_t* vocab_data,
+        const uint32_t* vocab_offsets,
+        const int32_t* vocab_ids
+    ) {
+        if (!ignore_merges || num_vocab == 0u) return true;
+        if (!vocab_offsets || !vocab_ids) return false;
+        uint32_t total_bytes = vocab_offsets[num_vocab];
+        if (total_bytes > 0u && !vocab_data) return false;
+        if (total_bytes > 0u && !vocab_keys.append(vocab_data, total_bytes)) return false;
+
+        uint32_t bits = 4;
+        while ((1u << bits) < num_vocab * 2u + 8u) ++bits;
+        uint32_t cap = 1u << bits;
+        vocab_mask = cap - 1u;
+        vocab_table = static_cast<VocabSlot*>(std::calloc(cap, sizeof(VocabSlot)));
+        if (!vocab_table) return false;
+
+        for (uint32_t i = 0; i < num_vocab; ++i) {
+            uint32_t off = vocab_offsets[i];
+            uint32_t end_off = vocab_offsets[i + 1u];
+            if (end_off < off || end_off > total_bytes) return false;
+            uint32_t klen = end_off - off;
+            if (klen == 0u) continue;
+            const uint8_t* ptr = vocab_keys.data + off;
+            uint64_t h = hash_bytes(ptr, klen);
+            uint32_t idx = (uint32_t)(h & vocab_mask);
+            uint32_t tag = (uint32_t)(h >> 32);
+            if (tag == 0u) tag = 1u;
+            while (true) {
+                VocabSlot& slot = vocab_table[idx];
+                if (slot.hash_tag == 0u) {
+                    slot = VocabSlot{tag, off, klen, vocab_ids[i]};
+                    break;
+                }
+                if (slot.hash_tag == tag && slot.key_len == klen &&
+                    std::memcmp(vocab_keys.data + slot.key_off, ptr, klen) == 0) {
+                    break;
+                }
+                idx = (idx + 1u) & vocab_mask;
+            }
+        }
+        return true;
+    }
+
+    inline bool lookup_vocab(const uint8_t* ptr, uint32_t len, int32_t& out_id) const {
+        uint64_t h = hash_bytes(ptr, len);
+        uint32_t idx = (uint32_t)(h & vocab_mask);
+        uint32_t tag = (uint32_t)(h >> 32);
+        if (tag == 0u) tag = 1u;
+        while (true) {
+            const VocabSlot& slot = vocab_table[idx];
+            if (slot.hash_tag == 0u) return false;
+            if (slot.hash_tag == tag && slot.key_len == len &&
+                std::memcmp(vocab_keys.data + slot.key_off, ptr, len) == 0) {
+                out_id = slot.token_id;
+                return true;
+            }
+            idx = (idx + 1u) & vocab_mask;
+        }
     }
 
     bool build_added_trie(
@@ -496,7 +761,9 @@ struct BpeEncoder {
         for (uint32_t i = 0; i < root.edge_count; ++i) {
             const TrieEdge& e = trie_edges.data[root.edge_start + i];
             root_next[e.ch] = (int32_t)e.next_node;
-            single_first_byte = e.ch;
+            if (distinct_first_bytes < kMaxMemchrFirstBytes) {
+                first_bytes[distinct_first_bytes] = e.ch;
+            }
             ++distinct_first_bytes;
         }
         return true;
@@ -524,15 +791,18 @@ struct BpeEncoder {
     inline bool contains_added_token(const uint8_t* data, uint32_t len) const {
         if (!has_added || len == 0) return false;
         const uint8_t* end = data + len;
-        if (distinct_first_bytes == 1u) {
-            const uint8_t* p = data;
-            uint32_t first_node = (uint32_t)root_next[single_first_byte];
-            while (p < end) {
-                const uint8_t* hit =
-                    static_cast<const uint8_t*>(std::memchr(p, single_first_byte, (size_t)(end - p)));
-                if (!hit) return false;
-                if (match_trie_from(first_node, hit + 1, end)) return true;
-                p = hit + 1;
+        if (distinct_first_bytes <= kMaxMemchrFirstBytes) {
+            for (uint32_t f = 0; f < distinct_first_bytes; ++f) {
+                uint8_t fb = first_bytes[f];
+                uint32_t first_node = (uint32_t)root_next[fb];
+                const uint8_t* p = data;
+                while (p < end) {
+                    const uint8_t* hit =
+                        static_cast<const uint8_t*>(std::memchr(p, fb, (size_t)(end - p)));
+                    if (!hit) break;
+                    if (match_trie_from(first_node, hit + 1, end)) return true;
+                    p = hit + 1;
+                }
             }
             return false;
         }
@@ -602,7 +872,7 @@ struct BpeEncoder {
         return top;
     }
 
-    void bpe_small(const uint8_t* ptr, uint32_t len, int32_t* dst, uint32_t& dst_len) const {
+    __attribute__((noinline)) void bpe_small(const uint8_t* ptr, uint32_t len, int32_t* dst, uint32_t& dst_len) const {
         int32_t syms[kSmallPieceLimit];
         uint32_t ranks[kSmallPieceLimit];
         int32_t merged[kSmallPieceLimit];
@@ -675,7 +945,7 @@ struct BpeEncoder {
         dst_len = n;
     }
 
-    void bpe_large(const uint8_t* ptr, uint32_t len) {
+    __attribute__((noinline)) void bpe_large(const uint8_t* ptr, uint32_t len) {
         if (!scratch_syms.resize(len) || !scratch_prev.resize(len) || !scratch_next.resize(len)) {
             oom = true;
             return;
@@ -738,10 +1008,18 @@ struct BpeEncoder {
         }
     }
 
-    inline void encode_piece(const uint8_t* ptr, uint32_t len) {
+    __attribute__((noinline)) void encode_piece(const uint8_t* ptr, uint32_t len) {
         if (len == 1u) {
             if (!out_ids.push_back(byte_token_ids[ptr[0]])) oom = true;
             return;
+        }
+        // Under ignore_merges, a piece present whole in model.vocab emits directly before any merge.
+        if (ignore_merges && vocab_table) {
+            int32_t vid = 0;
+            if (lookup_vocab(ptr, len, vid)) {
+                if (!out_ids.push_back(vid)) oom = true;
+                return;
+            }
         }
         if (len == 2u) {
             int32_t b0 = byte_token_ids[ptr[0]];
@@ -806,7 +1084,8 @@ struct BpeEncoder {
         bpe_large(ptr, len);
     }
 
-    bool encode_doc(const uint8_t* data, uint32_t len) {
+    template <uint32_t Mode>
+    bool encode_doc_impl(const uint8_t* data, uint32_t len) {
         if (len == 0u) return true;
         if (contains_added_token(data, len)) return false;
 
@@ -814,7 +1093,7 @@ struct BpeEncoder {
         uint32_t pos = 0;
         while (pos < len) {
             uint32_t piece_end = 0;
-            if (!scan_next_piece(data, pos, len, piece_end)) {
+            if (!scan_next_piece<Mode>(data, pos, len, piece_end, has_nfc)) {
                 out_ids.len = doc_start;
                 return false;
             }
@@ -827,20 +1106,88 @@ struct BpeEncoder {
         }
         return true;
     }
+
+    template <uint32_t Mode>
+    int encode_batch_impl(
+        const uint8_t* data,
+        const uint64_t* doc_offsets,
+        uint32_t num_docs,
+        uint64_t* out_token_offsets,
+        uint8_t* out_fallback_flags,
+        uint32_t& n_fallbacks
+    ) {
+        out_token_offsets[0] = 0;
+        for (uint32_t i = 0; i < num_docs; ++i) {
+            uint64_t start = doc_offsets[i];
+            uint64_t end = doc_offsets[i + 1u];
+            uint64_t dlen = end - start;
+            if (dlen > 0x7FFFFFFFull) {
+                out_fallback_flags[i] = 1u;
+                ++n_fallbacks;
+            } else if (dlen == 0u || encode_doc_impl<Mode>(data + start, (uint32_t)dlen)) {
+                out_fallback_flags[i] = 0u;
+            } else {
+                if (oom) {
+                    out_ids.clear();
+                    return -1;
+                }
+                out_fallback_flags[i] = 1u;
+                ++n_fallbacks;
+            }
+            out_token_offsets[i + 1u] = (uint64_t)out_ids.len;
+        }
+        return 0;
+    }
 };
 
 Buf<uint32_t> g_scan_offsets;
+
+template <uint32_t Mode>
+int scan_debug_impl(
+    const uint8_t* data,
+    uint32_t len,
+    const uint32_t** out_piece_offsets,
+    uint32_t* out_num_pieces,
+    uint8_t* out_fallback,
+    bool has_nfc
+) {
+    g_scan_offsets.clear();
+    if (!g_scan_offsets.push_back(0u)) return -1;
+    uint32_t pos = 0;
+    while (pos < len) {
+        uint32_t piece_end = 0;
+        if (!scan_next_piece<Mode>(data, pos, len, piece_end, has_nfc)) {
+            *out_piece_offsets = nullptr;
+            *out_num_pieces = 0u;
+            *out_fallback = 1u;
+            return 0;
+        }
+        if (!g_scan_offsets.push_back(piece_end)) return -1;
+        pos = piece_end;
+    }
+    *out_piece_offsets = g_scan_offsets.data;
+    *out_num_pieces = (uint32_t)(g_scan_offsets.len - 1u);
+    *out_fallback = 0u;
+    return 0;
+}
 
 }  // namespace
 
 extern "C" {
 
 void* halo_bpe_create(
+    uint32_t scanner_mode,
+    uint8_t has_nfc,
+    uint8_t ignore_merges,
     const int32_t* byte_token_ids,
     uint32_t num_merges,
     const int32_t* merge_left,
     const int32_t* merge_right,
     const int32_t* merge_out,
+    uint32_t num_vocab,
+    const uint8_t* vocab_data,
+    const uint32_t* vocab_offsets,
+    const int32_t* vocab_ids,
     uint32_t num_added,
     const uint8_t* added_data,
     const uint32_t* added_offsets
@@ -849,11 +1196,18 @@ void* halo_bpe_create(
     BpeEncoder* enc = static_cast<BpeEncoder*>(std::calloc(1, sizeof(BpeEncoder)));
     if (!enc) return nullptr;
     if (!enc->init(
+            scanner_mode,
+            has_nfc,
+            ignore_merges,
             byte_token_ids,
             num_merges,
             merge_left,
             merge_right,
             merge_out,
+            num_vocab,
+            vocab_data,
+            vocab_offsets,
+            vocab_ids,
             num_added,
             added_data,
             added_offsets
@@ -892,26 +1246,21 @@ int halo_bpe_encode_batch(
     enc->out_ids.clear();
 
     uint32_t n_fallbacks = 0;
-    out_token_offsets[0] = 0;
-    for (uint32_t i = 0; i < num_docs; ++i) {
-        uint64_t start = doc_offsets[i];
-        uint64_t end = doc_offsets[i + 1u];
-        uint64_t dlen = end - start;
-        if (dlen > 0x7FFFFFFFull) {
-            out_fallback_flags[i] = 1u;
-            ++n_fallbacks;
-        } else if (dlen == 0u || enc->encode_doc(data + start, (uint32_t)dlen)) {
-            out_fallback_flags[i] = 0u;
-        } else {
-            if (enc->oom) {
-                enc->out_ids.clear();
-                return -1;
-            }
-            out_fallback_flags[i] = 1u;
-            ++n_fallbacks;
-        }
-        out_token_offsets[i + 1u] = (uint64_t)enc->out_ids.len;
+    int rc = -1;
+    if (enc->scanner_mode == SCANNER_QWEN2) {
+        rc = enc->encode_batch_impl<SCANNER_QWEN2>(
+            data, doc_offsets, num_docs, out_token_offsets, out_fallback_flags, n_fallbacks
+        );
+    } else if (enc->scanner_mode == SCANNER_O200K) {
+        rc = enc->encode_batch_impl<SCANNER_O200K>(
+            data, doc_offsets, num_docs, out_token_offsets, out_fallback_flags, n_fallbacks
+        );
+    } else if (enc->scanner_mode == SCANNER_TEKKEN) {
+        rc = enc->encode_batch_impl<SCANNER_TEKKEN>(
+            data, doc_offsets, num_docs, out_token_offsets, out_fallback_flags, n_fallbacks
+        );
     }
+    if (rc != 0) return rc;
 
     *out_ids_ptr = (enc->out_ids.len == 0u) ? nullptr : enc->out_ids.data;
     *out_total_ids = (uint64_t)enc->out_ids.len;
@@ -920,6 +1269,8 @@ int halo_bpe_encode_batch(
 }
 
 int halo_bpe_scan_debug(
+    uint32_t scanner_mode,
+    uint8_t has_nfc,
     const uint8_t* data,
     uint32_t len,
     const uint32_t** out_piece_offsets,
@@ -927,24 +1278,17 @@ int halo_bpe_scan_debug(
     uint8_t* out_fallback
 ) {
     if (!out_piece_offsets || !out_num_pieces || !out_fallback) return -1;
-    g_scan_offsets.clear();
-    if (!g_scan_offsets.push_back(0u)) return -1;
-    uint32_t pos = 0;
-    while (pos < len) {
-        uint32_t piece_end = 0;
-        if (!scan_next_piece(data, pos, len, piece_end)) {
-            *out_piece_offsets = nullptr;
-            *out_num_pieces = 0u;
-            *out_fallback = 1u;
-            return 0;
-        }
-        if (!g_scan_offsets.push_back(piece_end)) return -1;
-        pos = piece_end;
+    bool nfc = has_nfc != 0u;
+    if (scanner_mode == SCANNER_QWEN2) {
+        return scan_debug_impl<SCANNER_QWEN2>(data, len, out_piece_offsets, out_num_pieces, out_fallback, nfc);
     }
-    *out_piece_offsets = g_scan_offsets.data;
-    *out_num_pieces = (uint32_t)(g_scan_offsets.len - 1u);
-    *out_fallback = 0u;
-    return 0;
+    if (scanner_mode == SCANNER_O200K) {
+        return scan_debug_impl<SCANNER_O200K>(data, len, out_piece_offsets, out_num_pieces, out_fallback, nfc);
+    }
+    if (scanner_mode == SCANNER_TEKKEN) {
+        return scan_debug_impl<SCANNER_TEKKEN>(data, len, out_piece_offsets, out_num_pieces, out_fallback, nfc);
+    }
+    return -1;
 }
 
 }  // extern "C"
