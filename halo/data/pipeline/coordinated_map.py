@@ -221,12 +221,7 @@ def _resolve_balanced_ranges(dataset: Dataset, column: str, num_proc: int) -> li
 
 
 def _map_balanced_slices(
-    slices: dict[str, list[int]],
-    rows: Dataset,
-    map_fn: Callable,
-    batch_size: int | None,
-    keep_columns: list[str],
-    schema: pa.Schema | None,
+    slices: dict[str, list[int]], rows: Dataset, map_fn: Callable, batch_size: int | None, schema: pa.Schema | None
 ) -> pa.Table:
     """Map each ``[start, end)`` slice of ``rows`` in ``batch_size``-row batches and return one Arrow table."""
     tables: list[pa.Table] = []
@@ -234,17 +229,8 @@ def _map_balanced_slices(
     for start, end in zip(slices["start"], slices["end"], strict=True):
         step = batch_size or max(1, end - start)
         for pos in range(start, end, step):
-            sub = rows[pos : min(pos + step, end)]
-            out = map_fn(LazyBatch(sub, formatter))
-            tbl = (
-                out
-                if isinstance(out, pa.Table)
-                else pa.Table.from_pydict(dict(out), schema=None if keep_columns else schema)
-            )
-            if keep_columns:
-                cols = {c: tbl.column(c) if c in tbl.column_names else sub.column(c) for c in keep_columns}
-                cols.update({c: tbl.column(c) for c in tbl.column_names if c not in cols})
-                tbl = pa.Table.from_arrays(list(cols.values()), names=list(cols))
+            out = map_fn(LazyBatch(rows[pos : min(pos + step, end)], formatter))
+            tbl = out if isinstance(out, pa.Table) else pa.Table.from_pydict(dict(out), schema=schema)
             tables.append(tbl.cast(schema) if schema is not None and tbl.schema != schema else tbl)
     non_empty = [t for t in tables if t.num_rows > 0]
     if non_empty:
@@ -253,15 +239,9 @@ def _map_balanced_slices(
 
 
 def _find_balanced_map_runner(
-    dataset: Dataset | DatasetDict,
-    fn: Callable,
-    desc: str | None,
-    num_proc: int,
-    cache_file_name: str,
-    balance_column: str | None,
-    op_kwargs: dict,
-) -> tuple[Callable, int] | None:
-    """``(run_fn, workers)`` for a byte-balanced driver map, or ``None`` to fall through to ``Dataset.map``."""
+    dataset: Dataset | DatasetDict, fn: Callable, num_proc: int, balance_column: str | None, op_kwargs: dict
+) -> tuple[Dataset, Callable, dict, int] | None:
+    """``(driver, worker, driver_kwargs, workers)`` for a byte-balanced map, or ``None`` for ``Dataset.map``."""
     if not (
         balance_column
         and isinstance(dataset, Dataset)
@@ -277,30 +257,21 @@ def _find_balanced_map_runner(
     remove = op_kwargs.get("remove_columns")
     removed = {remove} if isinstance(remove, str) else set(remove or ())
     col_type = dataset.data.column(balance_column).type
-    if not (removed.issubset(dataset.column_names) and any(check(col_type) for check in _BYTE_LENGTH_TYPES)):
+    if removed != set(dataset.column_names) or not any(check(col_type) for check in _BYTE_LENGTH_TYPES):
         return None
     ranges = _resolve_balanced_ranges(dataset, balance_column, num_proc)
     driver = Dataset.from_dict({"start": [s for s, _ in ranges], "end": [e for _, e in ranges]})
-    workers = max(1, min(num_proc, len(ranges)))
     features, fn_kwargs = op_kwargs.get("features"), op_kwargs.get("fn_kwargs")
-    worker: Callable = functools.partial(
+    worker = functools.partial(
         _map_balanced_slices,
         rows=dataset.with_format("arrow"),
         map_fn=functools.partial(fn, **fn_kwargs) if fn_kwargs else fn,
         batch_size=op_kwargs.get("batch_size", _PACK_BATCH_ROWS),
-        keep_columns=[c for c in dataset.column_names if c not in removed],
         schema=features.arrow_schema if features is not None else None,
     )
-    if _maps_in_workers(workers):
-        worker = _PickledOnceCallable(worker, None, cache_file_name)
-    driver_kwargs = {
-        "batched": True,
-        "batch_size": 1,
-        "remove_columns": ["start", "end"],
-        "desc": desc,
-        **{k: op_kwargs[k] for k in ("features", "writer_batch_size") if op_kwargs.get(k) is not None},
-    }
-    return functools.partial(driver.map, worker, **driver_kwargs), workers
+    driver_kwargs: dict[str, Any] = {"batched": True, "batch_size": 1, "remove_columns": ["start", "end"]}
+    driver_kwargs.update({k: op_kwargs[k] for k in ("features", "writer_batch_size") if op_kwargs.get(k) is not None})
+    return driver, worker, driver_kwargs, max(1, min(num_proc, len(ranges)))
 
 
 def _cached_map_or_filter(
@@ -327,29 +298,22 @@ def _cached_map_or_filter(
     reject_self_capturing_fn(fn, num_proc, operation_name)
     cache_file_name = map_cache_file_name(operation, fn, dataset, desc, op_kwargs, cache_key_extras=cache_key_extras)
 
+    run_operation = getattr(dataset, operation)
     if operation == "map":
-        balanced = _find_balanced_map_runner(dataset, fn, desc, num_proc, cache_file_name, balance_column, op_kwargs)
+        balanced = _find_balanced_map_runner(dataset, fn, num_proc, balance_column, op_kwargs)
         if balanced is not None:
-            run_fn, workers = balanced
-            return coordinated_dataset_operation(
-                run_fn,
-                dataset=dataset,
-                operation_name=operation_name,
-                num_proc=workers,
-                cache_file_name=cache_file_name,
-            )
+            driver, fn, op_kwargs, num_proc = balanced
+            run_operation = driver.map
+        elif isinstance(dataset, DatasetDict):
+            by_split = _remove_columns_by_split(dataset, op_kwargs.get("remove_columns"))
+            if by_split is not None:
+                run_operation = functools.partial(_map_with_columns_by_split, dataset)
+                op_kwargs = {**op_kwargs, "remove_columns": by_split}
 
     # Wrapped after the naming, which reads the bare callable's source and closure. A coroutine function stays bare:
     # datasets' map and filter pick their async path off the callable they are handed.
     if _maps_in_workers(num_proc) and not inspect.iscoroutinefunction(fn):
         fn = _PickledOnceCallable(fn, op_kwargs.pop("fn_kwargs", None), cache_file_name)
-
-    run_operation = getattr(dataset, operation)
-    if operation == "map" and isinstance(dataset, DatasetDict):
-        by_split = _remove_columns_by_split(dataset, op_kwargs.get("remove_columns"))
-        if by_split is not None:
-            run_operation = functools.partial(_map_with_columns_by_split, dataset)
-            op_kwargs = {**op_kwargs, "remove_columns": by_split}
 
     return coordinated_dataset_operation(
         lambda **kwargs: run_operation(fn, desc=desc, **op_kwargs, **kwargs),
@@ -371,8 +335,7 @@ def coordinated_map(
     **map_kwargs,
 ) -> Dataset | DatasetDict:
     """COLLECTIVE: a deterministically-cached ``dataset.map``; ``cache_key_extras`` keys the output-affecting tunables
-    the function's source and closure do not show, and ``balance_column`` shards a disk-backed batched ``Dataset``
-    map into byte-balanced contiguous worker slices."""
+    the function's source and closure do not show. ``balance_column`` shards a disk-backed batched map by its bytes."""
     return _cached_map_or_filter(
         "map", dataset, map_fn, desc, num_proc, map_kwargs, cache_key_extras, balance_column=balance_column
     )

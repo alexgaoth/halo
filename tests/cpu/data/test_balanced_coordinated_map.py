@@ -156,16 +156,34 @@ def test_balanced_map_matches_unbalanced_rows_order_and_features(tmp_path, monke
     assert balanced[:] == unbalanced[:]
     assert balanced.data.schema.field("lengths").type.value_type == pa.int32()
 
-    # Also verify keeping source columns with inferred features (features=None).
-    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / f"cache-keep-unbalanced-{num_proc}"))
-    keep_unbalanced = coordinated_map(ds, _add_byte_count, desc="keep", num_proc=num_proc, batched=True, batch_size=17)
-    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / f"cache-keep-balanced-{num_proc}"))
-    keep_balanced = coordinated_map(
-        ds, _add_byte_count, desc="keep", num_proc=num_proc, batched=True, batch_size=17, balance_column="text"
+    # Keeping source columns (none or only some removed) falls back cleanly to Dataset.map.
+    calls: list[tuple[str, int]] = []
+    real_resolve = coordinated_map_mod._resolve_balanced_ranges
+    monkeypatch.setattr(
+        coordinated_map_mod,
+        "_resolve_balanced_ranges",
+        lambda dataset, column, n: (calls.append((column, n)), real_resolve(dataset, column, n))[1],
     )
-    assert keep_balanced.column_names == keep_unbalanced.column_names
-    assert keep_balanced.features == keep_unbalanced.features
-    assert keep_balanced[:] == keep_unbalanced[:]
+    for label, remove in (("keep-all", None), ("keep-partial", ["text"])):
+        monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / f"cache-{label}-unbalanced-{num_proc}"))
+        keep_unbalanced = coordinated_map(
+            ds, _add_byte_count, desc=label, num_proc=num_proc, batched=True, batch_size=17, remove_columns=remove
+        )
+        monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / f"cache-{label}-balanced-{num_proc}"))
+        keep_balanced = coordinated_map(
+            ds,
+            _add_byte_count,
+            desc=label,
+            num_proc=num_proc,
+            batched=True,
+            batch_size=17,
+            remove_columns=remove,
+            balance_column="text",
+        )
+        assert calls == [], f"{label} must fall back to Dataset.map"
+        assert keep_balanced.column_names == keep_unbalanced.column_names
+        assert keep_balanced.features == keep_unbalanced.features
+        assert keep_balanced[:] == keep_unbalanced[:]
 
 
 @pytest.mark.parametrize("pack_sequences", [False, True], ids=["unpacked", "packed"])
