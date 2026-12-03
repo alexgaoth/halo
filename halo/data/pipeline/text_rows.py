@@ -4,9 +4,13 @@ import functools
 from collections.abc import Callable
 from typing import Any
 
-from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase, PreTrainedTokenizerFast
+from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase
 
-from halo.data.bpe.encoder import resolve_cached_encoder, resolve_cached_encoder_key
+from halo.data.bpe.encoder import (
+    resolve_cached_encoder,
+    resolve_cached_encoder_key,
+    supports_fast_batch_encode,
+)
 from halo.data.chat_render import (
     render_chat_template,
     render_conversation,
@@ -165,26 +169,6 @@ def _resize_bpe_cache(tokenizer: PreTrainedTokenizer, capacity: int) -> None:
         resize(capacity)
 
 
-def _supports_fast_batch_encode(tokenizer: PreTrainedTokenizer) -> bool:
-    """True when ``tokenizer`` routes plain batch calls straight to Rust ``encode_batch_fast`` without changing ids."""
-    if not isinstance(tokenizer, PreTrainedTokenizerFast):
-        return False
-    cls = type(tokenizer)
-    if cls.__call__ is not PreTrainedTokenizerBase.__call__:
-        return False
-    if cls._encode_plus is not PreTrainedTokenizerFast._encode_plus:
-        return False
-    backend = getattr(tokenizer, "backend_tokenizer", None)
-    if backend is None or not callable(getattr(backend, "encode_batch_fast", None)):
-        return False
-    return (
-        backend.padding is None
-        and backend.truncation is None
-        and not getattr(tokenizer, "split_special_tokens", False)
-        and not getattr(backend, "encode_special_tokens", False)
-    )
-
-
 def build_text_row_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
@@ -200,7 +184,7 @@ def build_text_row_processor(
     add_eos = append_eos and eos_id is not None
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = max(0, max_length - 1) if add_eos else max(0, max_length)
-    fast_batch_encode = _supports_fast_batch_encode(tokenizer)
+    fast_batch_encode = supports_fast_batch_encode(tokenizer)
     batch_encode = isinstance(tokenizer, PreTrainedTokenizerBase)
     # Build and probe once in the parent; the closure captures only the string key so map caching stays clean.
     native_encoder_key = resolve_cached_encoder_key(tokenizer)

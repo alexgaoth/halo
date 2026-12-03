@@ -5,6 +5,7 @@ unsupported-pipeline rejections, parity-probe failure, and content-hashed build 
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import logging
 import subprocess
 from pathlib import Path
@@ -14,7 +15,13 @@ from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_toke
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 from halo.data.bpe import encoder as bpe_encoder
-from halo.data.bpe.encoder import QWEN2_PATTERN, Encoder, build_shared_library, try_build
+from halo.data.bpe.encoder import (
+    QWEN2_PATTERN,
+    Encoder,
+    build_shared_library,
+    supports_fast_batch_encode,
+    try_build,
+)
 
 _EOS = "<|im_end|>"
 _SPECIAL = "<|im_start|>"
@@ -264,6 +271,28 @@ def test_custom_call_subclass_rejected(synthetic_qwen2_tokenizer):
 
     tok = _CustomCallTokenizer(tokenizer_object=synthetic_qwen2_tokenizer.backend_tokenizer)
     assert try_build(tok) is None
+
+
+def test_shared_predicate_rejects_custom_encode_plus_and_split_special_tokens(synthetic_qwen2_tokenizer, caplog):
+    assert supports_fast_batch_encode(synthetic_qwen2_tokenizer)
+
+    class _CustomEncodePlusTokenizer(PreTrainedTokenizerFast):
+        def _encode_plus(self, *args, **kwargs):
+            return super()._encode_plus(*args, **kwargs)
+
+    custom_ep_tok = _CustomEncodePlusTokenizer(tokenizer_object=synthetic_qwen2_tokenizer.backend_tokenizer)
+    assert not supports_fast_batch_encode(custom_ep_tok)
+    with caplog.at_level(logging.DEBUG, logger="halo.data.bpe.encoder"):
+        assert try_build(custom_ep_tok) is None
+    assert any("Native BPE encoder unsupported" in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    split_tok = copy.deepcopy(synthetic_qwen2_tokenizer)
+    split_tok.split_special_tokens = True
+    assert not supports_fast_batch_encode(split_tok)
+    with caplog.at_level(logging.DEBUG, logger="halo.data.bpe.encoder"):
+        assert try_build(split_tok) is None
+    assert any("Native BPE encoder unsupported" in rec.message for rec in caplog.records)
 
 
 @pytest.mark.parametrize("bad_merge", [["", "a"], ["a", ""], " a", "a "])

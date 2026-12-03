@@ -14,7 +14,12 @@ from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_toke
 from transformers import AutoTokenizer, PreTrainedTokenizerBase, PreTrainedTokenizerFast
 
 from halo.data.bpe import encoder as bpe_encoder
-from halo.data.bpe.encoder import QWEN2_PATTERN, Encoder, resolve_cached_encoder_key
+from halo.data.bpe.encoder import (
+    QWEN2_PATTERN,
+    Encoder,
+    resolve_cached_encoder_key,
+    supports_fast_batch_encode,
+)
 from halo.data.pipeline import map_cache_key, text_rows
 from halo.data.pipeline.map_cache_key import map_cache_file_name
 from halo.data.pipeline.text_rows import build_text_row_processor
@@ -678,6 +683,41 @@ def test_refused_tokenizer_stays_on_hf_path(bpe_tokenizer):
     assert tokenized["input_ids"] == _reference_text_rows(
         _NATIVE_INTEGRATION_TEXTS, bpe_tokenizer, max_length=16, append_eos=True, truncate=True
     )
+
+
+def test_native_encoder_refuses_split_special_tokens_and_stays_on_hf_path(qwen2_tokenizer, monkeypatch, caplog):
+    """A Qwen2-style tokenizer with ``split_special_tokens=True`` fails the shared predicate, skips both the native
+    encoder and ``encode_batch_fast``, and stays on the HF ``__call__`` path with identical ids."""
+    assert supports_fast_batch_encode(qwen2_tokenizer)
+    assert resolve_cached_encoder_key(qwen2_tokenizer) is not None
+
+    split_tok = copy.deepcopy(qwen2_tokenizer)
+    split_tok.split_special_tokens = True
+    ref_split_tok = copy.deepcopy(split_tok)
+
+    texts = [f"before {_SPECIAL} after", "The quick brown fox jumps over the lazy dog."]
+    expected = _reference_text_rows(texts, ref_split_tok, max_length=32, append_eos=True, truncate=True)
+    # Anti-vacuity: bypassing the shared gate would leave _SPECIAL unsplit and disagree with HF __call__.
+    unsplit = _reference_text_rows(texts, qwen2_tokenizer, max_length=32, append_eos=True, truncate=True)
+    assert expected != unsplit
+
+    assert not supports_fast_batch_encode(split_tok)
+    with caplog.at_level(logging.DEBUG, logger="halo.data.bpe.encoder"):
+        assert resolve_cached_encoder_key(split_tok) is None
+    assert any("Native BPE encoder unsupported" in rec.message for rec in caplog.records)
+
+    calls: list[int] = []
+    orig_call = PreTrainedTokenizerBase.__call__
+
+    def _record_call(self, *args, **kwargs):
+        calls.append(1)
+        return orig_call(self, *args, **kwargs)
+
+    monkeypatch.setattr(PreTrainedTokenizerBase, "__call__", _record_call)
+    config = PreprocessingConfig(model_name_or_path="fake/qwen2", mode="text", max_length=32, num_proc=1)
+    tokenized = tokenize_dataset(Dataset.from_dict({"text": texts}), split_tok, config)
+    assert calls == [1]
+    assert tokenized["input_ids"] == expected
 
 
 def test_native_processor_closure_captures_only_key_and_avoids_unfingerprintable_warning(qwen2_tokenizer, monkeypatch):

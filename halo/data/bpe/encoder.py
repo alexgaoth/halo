@@ -495,25 +495,37 @@ def _verify_parity_probe(encoder: Encoder, backend_tokenizer: Any, probes: list[
     encoder.reset_stats()
 
 
+def supports_fast_batch_encode(tokenizer: Any) -> bool:
+    """True when ``tokenizer`` routes plain batch calls straight to Rust ``encode_batch_fast`` without changing ids."""
+    if not isinstance(tokenizer, PreTrainedTokenizerFast):
+        return False
+    cls = type(tokenizer)
+    if cls.__call__ is not PreTrainedTokenizerBase.__call__:
+        return False
+    if cls._encode_plus is not PreTrainedTokenizerFast._encode_plus:
+        return False
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None or not callable(getattr(backend, "encode_batch_fast", None)):
+        return False
+    return (
+        backend.padding is None
+        and backend.truncation is None
+        and not getattr(tokenizer, "split_special_tokens", False)
+        and not getattr(backend, "encode_special_tokens", False)
+    )
+
+
 def _resolve_tokenizer_key(tokenizer: Any) -> tuple[str, str] | None:
     """Return ``(sha256_key, serialized_json)`` for an eligible fast tokenizer, or None."""
-    if not isinstance(tokenizer, PreTrainedTokenizerFast):
+    if not supports_fast_batch_encode(tokenizer):
         logger.debug(
-            "Native BPE encoder unsupported for tokenizer: not a PreTrainedTokenizerFast (%s)",
+            "Native BPE encoder unsupported for tokenizer: ineligible for fast batch encode (%s)",
             type(tokenizer).__name__,
         )
         return None
-    if type(tokenizer).__call__ is not PreTrainedTokenizerBase.__call__:
-        logger.debug(
-            "Native BPE encoder unsupported for tokenizer: custom tokenizer __call__ (%s)",
-            type(tokenizer).__name__,
-        )
-        return None
-    backend = getattr(tokenizer, "backend_tokenizer", None)
-    if backend is None or not hasattr(backend, "to_str") or not hasattr(backend, "encode_batch_fast"):
-        logger.debug(
-            "Native BPE encoder unsupported for tokenizer: missing fast backend_tokenizer with to_str and encode_batch_fast"
-        )
+    backend = tokenizer.backend_tokenizer
+    if not callable(getattr(backend, "to_str", None)):
+        logger.debug("Native BPE encoder unsupported for tokenizer: backend_tokenizer missing to_str")
         return None
     serialized = backend.to_str()
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest(), serialized
