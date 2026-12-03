@@ -1,13 +1,18 @@
 #!/usr/bin/env python
 import ast
+import hashlib
 import inspect
+import json
+import os
+import subprocess
+import sys
 
 import pytest
 from datasets import Dataset, DatasetDict
-from tokenizers import Tokenizer
-from tokenizers.models import WordLevel
+from tokenizers import AddedToken, Tokenizer, normalizers, pre_tokenizers
+from tokenizers.models import BPE, Unigram, WordLevel, WordPiece
 from tokenizers.processors import TemplateProcessing
-from transformers import ProcessorMixin
+from transformers import PreTrainedTokenizerFast, ProcessorMixin
 
 from halo.data.chat_render import render_conversation, tokenize_rendered
 from halo.data.collators.self_distill import (
@@ -28,6 +33,7 @@ from halo.data.pipeline import map_cache_key
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map
 from halo.data.pipeline.map_cache_key import (
     CACHE_KEY_ATTR,
+    _canonical_backend_state,
     _closure_fingerprint,
     _tokenizer_content_sig,
     function_cache_id,
@@ -36,7 +42,7 @@ from halo.data.pipeline.map_cache_key import (
 )
 from halo.data.pipeline.tree_rows import build_tree_row_processor
 from halo.data.tree_layout import serialize_tree
-from tests.common.models import QWEN3_0_6B
+from tests.common.models import QWEN3_0_6B, QWEN3_4B_INSTRUCT
 from tests.common.repo import REPO_ROOT
 from tests.common.tokenizers import load_cached_tokenizer
 
@@ -366,6 +372,203 @@ def test_tokenizer_content_sig_still_separates_different_vocabs():
     templated = _backend(dict(shared))
     templated.post_processor = TemplateProcessing(single="a $A", special_tokens=[("a", 1)])
     assert _tokenizer_content_sig(_Fast(templated)) != same, "a post-processor change must key a different cache"
+
+
+def _build_bpe_backend(
+    *,
+    vocab: dict[str, int] | None = None,
+    merges: list[tuple[str, str]] | None = None,
+    normalizer=None,
+    pre_tokenizer=None,
+    added_token: str = "<|special|>",
+) -> Tokenizer:
+    backend = Tokenizer(
+        BPE(
+            vocab=vocab or {"<unk>": 0, "[PAD]": 1, "a": 2, "b": 3, "c": 4, "ab": 5, "bc": 6},
+            merges=merges if merges is not None else [("a", "b"), ("b", "c")],
+            unk_token="<unk>",
+        )
+    )
+    backend.normalizer = normalizer if normalizer is not None else normalizers.NFC()
+    backend.pre_tokenizer = pre_tokenizer if pre_tokenizer is not None else pre_tokenizers.Whitespace()
+    backend.add_special_tokens([AddedToken(added_token, special=True)])
+    return backend
+
+
+def _reordered_backend_json(serialized: str) -> str:
+    """Re-serialize ``serialized`` with top-level keys sorted so ``version``/``truncation``/``padding`` leave the
+    leading positions and force the ``json.loads`` fallback path."""
+    return json.dumps(json.loads(serialized), sort_keys=True)
+
+
+def test_tokenizer_content_sig_fast_path_invariance():
+    """Fast-path prefix normalization keeps the signature invariant across truncation and padding calls without
+    mutating the backend's live state."""
+    tok = PreTrainedTokenizerFast(tokenizer_object=_build_bpe_backend(), pad_token="[PAD]")
+    assert tok.backend_tokenizer.truncation is None
+    assert tok.backend_tokenizer.padding is None
+    assert _canonical_backend_state(tok.backend_tokenizer.to_str()) is not None
+
+    pristine = _tokenizer_content_sig(tok)
+    assert pristine and len(pristine) == 16
+    int(pristine, 16)
+
+    tok("a b c a b c a b c a b c", truncation=True, max_length=8)
+    assert tok.backend_tokenizer.truncation is not None
+    assert _canonical_backend_state(tok.backend_tokenizer.to_str()) is not None
+    assert _tokenizer_content_sig(tok) == pristine, "truncation=True re-keyed the fast path"
+    assert tok.backend_tokenizer.truncation is not None, "_tokenizer_content_sig must not mutate backend truncation"
+
+    tok(["a", "a b c"], padding=True)
+    assert tok.backend_tokenizer.padding is not None
+    assert _canonical_backend_state(tok.backend_tokenizer.to_str()) is not None
+    assert _tokenizer_content_sig(tok) == pristine, "padding=True re-keyed the fast path"
+    assert tok.backend_tokenizer.padding is not None, "_tokenizer_content_sig must not mutate backend padding"
+
+    tok(["a", "a b c a b c a b c"], truncation=True, max_length=4, padding=True)
+    assert tok.backend_tokenizer.truncation is not None
+    assert tok.backend_tokenizer.padding is not None
+    assert _tokenizer_content_sig(tok) == pristine, "combined truncation and padding re-keyed the fast path"
+    assert tok.backend_tokenizer.truncation is not None
+    assert tok.backend_tokenizer.padding is not None
+
+
+def test_tokenizer_content_sig_sensitive_to_every_component():
+    """A change to vocab, merges, normalizer, pre-tokenizer or added tokens must each change the fast-path signature."""
+
+    class _Fast:
+        def __init__(self, backend):
+            self.backend_tokenizer = backend
+
+    base_backend = _build_bpe_backend()
+    assert _canonical_backend_state(base_backend.to_str()) is not None
+    base_sig = _tokenizer_content_sig(_Fast(base_backend))
+    assert base_sig == _tokenizer_content_sig(_Fast(_build_bpe_backend()))
+
+    variants = {
+        "vocab": _build_bpe_backend(
+            vocab={"<unk>": 0, "[PAD]": 1, "a": 2, "b": 3, "c": 4, "ab": 5, "bc": 6, "d": 7},
+        ),
+        "merges": _build_bpe_backend(merges=[("b", "c"), ("a", "b")]),
+        "normalizer": _build_bpe_backend(normalizer=normalizers.NFKC()),
+        "pre_tokenizer": _build_bpe_backend(pre_tokenizer=pre_tokenizers.WhitespaceSplit()),
+        "added_token": _build_bpe_backend(added_token="<|other|>"),
+    }
+    for component, variant_backend in variants.items():
+        assert _canonical_backend_state(variant_backend.to_str()) is not None
+        variant_sig = _tokenizer_content_sig(_Fast(variant_backend))
+        assert variant_sig and len(variant_sig) == 16
+        assert variant_sig != base_sig, f"changing {component} did not change _tokenizer_content_sig"
+
+
+def test_tokenizer_content_sig_fallback_on_reordered_json(monkeypatch):
+    """A backend string whose prefix does not match ``tokenizers``'s layout falls back to full JSON parsing and keeps
+    truncation/padding invariance and vocab sensitivity on that path."""
+
+    class _BackendProxy:
+        def __init__(self, backend):
+            self._backend = backend
+
+        def to_str(self) -> str:
+            return self._backend.to_str()
+
+    class _Fast:
+        def __init__(self, backend):
+            self.backend_tokenizer = backend
+
+    tok = PreTrainedTokenizerFast(tokenizer_object=_build_bpe_backend(), pad_token="[PAD]")
+    proxy = _BackendProxy(tok.backend_tokenizer)
+    monkeypatch.setattr(proxy, "to_str", lambda: _reordered_backend_json(tok.backend_tokenizer.to_str()))
+    holder = _Fast(proxy)
+
+    reordered = proxy.to_str()
+    assert _canonical_backend_state(reordered) is None, "reordered JSON must take the fallback path"
+    expected_state = json.loads(reordered)
+    expected_state.pop("padding", None)
+    expected_state.pop("truncation", None)
+    expected_sig = hashlib.md5(json.dumps(expected_state, sort_keys=True).encode()).hexdigest()[:16]
+
+    pristine = _tokenizer_content_sig(holder)
+    assert pristine == expected_sig
+
+    tok("a b c a b c a b c a b c", truncation=True, max_length=8)
+    assert _canonical_backend_state(proxy.to_str()) is None
+    assert _tokenizer_content_sig(holder) == pristine, "truncation=True re-keyed the fallback path"
+
+    tok(["a", "a b c"], padding=True)
+    assert _canonical_backend_state(proxy.to_str()) is None
+    assert _tokenizer_content_sig(holder) == pristine, "padding=True re-keyed the fallback path"
+
+    other_backend = _build_bpe_backend(
+        vocab={"<unk>": 0, "[PAD]": 1, "a": 2, "b": 3, "c": 4, "ab": 5, "bc": 6, "d": 7},
+    )
+    other_proxy = _BackendProxy(other_backend)
+    monkeypatch.setattr(other_proxy, "to_str", lambda: _reordered_backend_json(other_backend.to_str()))
+    assert _tokenizer_content_sig(_Fast(other_proxy)) != pristine, "vocab change did not re-key the fallback path"
+
+
+def _sig_from_subprocess(code: str, hash_seed: str) -> str:
+    env = {**os.environ, "PYTHONHASHSEED": hash_seed}
+    completed = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return completed.stdout.strip()
+
+
+@pytest.mark.parametrize("kind", ["bpe", "wordpiece", "unigram"])
+def test_tokenizer_content_sig_cross_process_determinism(tmp_path, kind):
+    """Fresh subprocesses with distinct hash seeds must compute the exact same fast-path signature for BPE,
+    WordPiece and Unigram tokenizers."""
+    if kind == "bpe":
+        backend = _build_bpe_backend()
+    elif kind == "wordpiece":
+        backend = Tokenizer(WordPiece(vocab={"[UNK]": 0, "a": 1, "##b": 2, "c": 3, "##d": 4}, unk_token="[UNK]"))
+        backend.normalizer = normalizers.Lowercase()
+        backend.pre_tokenizer = pre_tokenizers.Whitespace()
+        backend.add_special_tokens([AddedToken("[CLS]", special=True)])
+    else:
+        backend = Tokenizer(Unigram([("<unk>", 0.0), ("a", -1.0), ("b", -1.5), ("ab", -2.0), ("c", -2.5)], unk_id=0))
+        backend.normalizer = normalizers.NFKC()
+        backend.pre_tokenizer = pre_tokenizers.Metaspace()
+        backend.add_special_tokens([AddedToken("<s>", special=True)])
+
+    saved = str(tmp_path / f"{kind}.json")
+    backend.save(saved)
+    script = (
+        "from types import SimpleNamespace\n"
+        "from tokenizers import Tokenizer\n"
+        "from halo.data.pipeline.map_cache_key import _canonical_backend_state, _tokenizer_content_sig\n"
+        f"b = Tokenizer.from_file({saved!r})\n"
+        "assert _canonical_backend_state(b.to_str()) is not None\n"
+        "print(_tokenizer_content_sig(SimpleNamespace(backend_tokenizer=b)))\n"
+    )
+    sig_a = _sig_from_subprocess(script, "1")
+    sig_b = _sig_from_subprocess(script, "2")
+    assert len(sig_a) == 16
+    assert sig_a == sig_b, f"{kind} signature diverged across subprocesses: {sig_a!r} != {sig_b!r}"
+
+
+def test_tokenizer_content_sig_cross_process_determinism_qwen3():
+    """Fresh subprocesses with distinct hash seeds must compute the exact same fast-path signature for Qwen3."""
+    tokenizer = load_cached_tokenizer(QWEN3_4B_INSTRUCT)
+    assert tokenizer.is_fast and tokenizer.backend_tokenizer is not None
+    assert _canonical_backend_state(tokenizer.backend_tokenizer.to_str()) is not None
+    expected = _tokenizer_content_sig(tokenizer)
+
+    script = (
+        "from transformers import AutoTokenizer\n"
+        "from halo.data.pipeline.map_cache_key import _canonical_backend_state, _tokenizer_content_sig\n"
+        f"t = AutoTokenizer.from_pretrained({QWEN3_4B_INSTRUCT!r}, local_files_only=True)\n"
+        "assert _canonical_backend_state(t.backend_tokenizer.to_str()) is not None\n"
+        "print(_tokenizer_content_sig(t))\n"
+    )
+    sig_a = _sig_from_subprocess(script, "1")
+    sig_b = _sig_from_subprocess(script, "2")
+    assert sig_a == sig_b == expected
 
 
 def test_kwargs_scalar_lists_distinct():
