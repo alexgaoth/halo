@@ -2,6 +2,8 @@
 """Batched raw-text tokenization: parity with per-row tokenization, folded rejection filtering, packed
 ``attention_mask`` omission, BPE cache resizing without mutating ``to_str()``, and cache-key cleanliness."""
 
+import copy
+
 import pyarrow as pa
 import pytest
 from datasets import Dataset
@@ -349,6 +351,205 @@ def test_gigatoken_backend_batched_text_parity(bpe_tokenizer, pack_sequences, nu
         )
     assert gt_out.column_names == hf_out.column_names
     assert gt_out[:] == hf_out[:]
+
+
+@pytest.mark.parametrize("append_eos", [False, True], ids=["no-eos", "eos"])
+def test_fast_batch_encode_parity_and_skips_tokenizer_call(bpe_tokenizer, monkeypatch, append_eos):
+    """Plain fast tokenizers bypass ``PreTrainedTokenizerBase.__call__`` via ``encode_batch_fast`` with exact parity
+    on special tokens, added tokens, unicode, empty and whitespace-only texts, without mutating ``to_str()``."""
+    texts = [
+        "The quick brown fox jumps over the lazy dog.",
+        "",
+        "   ",
+        "\t\n  ",
+        f"{_SPECIAL}{_EOS}",
+        f"before {_SPECIAL} middle {_ADDED} {_EOS} after",
+        "Ünïcodé — em—dash… quotes and emoji 🚀🔥 日本語",
+        "Short.",
+    ]
+    expected = _reference_text_rows(texts, bpe_tokenizer, max_length=64, append_eos=append_eos, truncate=False)
+    before = bpe_tokenizer.backend_tokenizer.to_str()
+
+    def _fail_if_called(self, *args, **kwargs):
+        raise AssertionError("fast batch path should call backend_tokenizer.encode_batch_fast, not tokenizer.__call__")
+
+    monkeypatch.setattr(PreTrainedTokenizerBase, "__call__", _fail_if_called)
+    processor = build_text_row_processor(
+        bpe_tokenizer, max_length=64, append_eos=append_eos, truncate=False, include_attention_mask=False
+    )
+    out = processor({"text": texts})
+
+    assert out["input_ids"] == expected
+    assert bpe_tokenizer.backend_tokenizer.to_str() == before
+
+
+def test_gigatoken_proxy_not_bypassed_by_fast_batch_encode(bpe_tokenizer, monkeypatch):
+    """``GigatokenTokenizerProxy`` spoofs ``__class__`` and forwards ``.backend_tokenizer``, so guard 2 must route it
+    through ``GigatokenTokenizerProxy.__call__`` instead of ``encode_batch_fast``."""
+    pytest.importorskip("gigatoken")
+    proxy = resolve_tokenizer_backend(bpe_tokenizer, "gigatoken")
+    texts = [
+        "The quick brown fox jumps.",
+        "",
+        "   ",
+        f"before {_SPECIAL} {_ADDED} {_EOS} after",
+        "Ünïcodé — em—dash… 🚀🔥 日本語",
+    ]
+    expected = build_text_row_processor(
+        bpe_tokenizer, max_length=64, append_eos=True, truncate=True, include_attention_mask=False
+    )({"text": texts})["input_ids"]
+
+    calls: list[tuple[bool, dict]] = []
+    orig_call = GigatokenTokenizerProxy.__call__
+
+    def _record_call(self, text=None, **kwargs):
+        calls.append((isinstance(text, list), dict(kwargs)))
+        return orig_call(self, text, **kwargs)
+
+    monkeypatch.setattr(GigatokenTokenizerProxy, "__call__", _record_call)
+    processor = build_text_row_processor(
+        proxy, max_length=64, append_eos=True, truncate=True, include_attention_mask=False
+    )
+    out = processor({"text": texts})
+
+    assert len(calls) == 1
+    assert calls[0][0] is True
+    assert calls[0][1].get("return_attention_mask") is False
+    assert calls[0][1].get("return_token_type_ids") is False
+    assert out["input_ids"] == expected
+
+
+@pytest.mark.parametrize("mode", ["padding", "truncation"])
+def test_fast_batch_encode_falls_back_with_backend_padding_or_truncation(bpe_tokenizer, monkeypatch, mode):
+    """Active backend ``padding`` or ``truncation`` falls back to ``tokenizer(...)``, matches old ids, and is never
+    mutated by ``build_text_row_processor``."""
+    tok_copy = copy.deepcopy(bpe_tokenizer)
+    ref_tok = copy.deepcopy(bpe_tokenizer)
+    if mode == "padding":
+        for tok in (tok_copy, ref_tok):
+            tok.backend_tokenizer.enable_padding(length=24, pad_id=tok.pad_token_id, pad_token=tok.pad_token)
+    else:
+        for tok in (tok_copy, ref_tok):
+            tok.backend_tokenizer.enable_truncation(max_length=3)
+
+    texts = [
+        "Short.",
+        "",
+        "   ",
+        "The quick brown fox jumps over the lazy dog.",
+        f"before {_SPECIAL} {_ADDED} after",
+    ]
+    non_empty = [text for text in texts if text]
+    # Anti-vacuity: bypassing the guard would silently pad or truncate these rows.
+    raw_fast_ids = [
+        encoding.ids for encoding in tok_copy.backend_tokenizer.encode_batch_fast(non_empty, add_special_tokens=False)
+    ]
+    expected_unpadded = [
+        bpe_tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in non_empty
+    ]
+    assert raw_fast_ids != expected_unpadded
+
+    expected = _reference_text_rows(texts, ref_tok, max_length=64, append_eos=True, truncate=True)
+    before = tok_copy.backend_tokenizer.to_str()
+    fixture_before = bpe_tokenizer.backend_tokenizer.to_str()
+
+    calls: list[list[str]] = []
+    orig_call = PreTrainedTokenizerBase.__call__
+
+    def _record_call(self, text=None, *args, **kwargs):
+        calls.append(text)
+        return orig_call(self, text, *args, **kwargs)
+
+    monkeypatch.setattr(PreTrainedTokenizerBase, "__call__", _record_call)
+    processor = build_text_row_processor(
+        tok_copy, max_length=64, append_eos=True, truncate=True, include_attention_mask=False
+    )
+    # Guard evaluation itself must not mutate backend_tokenizer.
+    assert tok_copy.backend_tokenizer.to_str() == before
+
+    out = processor({"text": texts})
+
+    assert len(calls) == 1
+    assert calls[0] == non_empty
+    assert out["input_ids"] == expected
+    # HF's own fallback __call__ clears padding/truncation inside set_truncation_and_padding, matching ref_tok.
+    assert tok_copy.backend_tokenizer.to_str() == ref_tok.backend_tokenizer.to_str()
+    assert bpe_tokenizer.backend_tokenizer.to_str() == fixture_before
+
+    # Across worker processes, the parent process's tokenizer keeps its serialized state unchanged end to end.
+    mp_tok = copy.deepcopy(bpe_tokenizer)
+    if mode == "padding":
+        mp_tok.backend_tokenizer.enable_padding(length=24, pad_id=mp_tok.pad_token_id, pad_token=mp_tok.pad_token)
+    else:
+        mp_tok.backend_tokenizer.enable_truncation(max_length=3)
+    mp_before = mp_tok.backend_tokenizer.to_str()
+    config = PreprocessingConfig(
+        model_name_or_path="fake/bpe",
+        mode="text",
+        max_length=64,
+        append_eos=True,
+        pack_sequences=False,
+        num_proc=2,
+    )
+    mp_out = tokenize_dataset(Dataset.from_dict({"text": texts}), mp_tok, config)
+    assert mp_out["input_ids"] == expected
+    assert mp_tok.backend_tokenizer.to_str() == mp_before
+
+
+def test_fast_batch_encode_falls_back_on_subclass_overrides_and_split_special_tokens(bpe_tokenizer, monkeypatch):
+    """Guards 2, 3 and 4 reject ``__call__`` overrides, ``_encode_plus`` overrides and ``split_special_tokens=True``."""
+    call_hits: list[int] = []
+
+    class _CustomCallFastTokenizer(PreTrainedTokenizerFast):
+        def __call__(self, *args, **kwargs):
+            call_hits.append(1)
+            return super().__call__(*args, **kwargs)
+
+    encode_plus_hits: list[int] = []
+
+    class _CustomEncodePlusFastTokenizer(PreTrainedTokenizerFast):
+        def _encode_plus(self, *args, **kwargs):
+            encode_plus_hits.append(1)
+            return super()._encode_plus(*args, **kwargs)
+
+    custom_call_tok = _CustomCallFastTokenizer(
+        tokenizer_object=Tokenizer.from_str(bpe_tokenizer.backend_tokenizer.to_str()),
+        eos_token=_EOS,
+        pad_token="<|pad|>",
+    )
+    build_text_row_processor(custom_call_tok, max_length=32, include_attention_mask=False)({"text": ["Short."]})
+    assert call_hits == [1]
+
+    custom_ep_tok = _CustomEncodePlusFastTokenizer(
+        tokenizer_object=Tokenizer.from_str(bpe_tokenizer.backend_tokenizer.to_str()),
+        eos_token=_EOS,
+        pad_token="<|pad|>",
+    )
+    build_text_row_processor(custom_ep_tok, max_length=32, include_attention_mask=False)({"text": ["Short."]})
+    assert encode_plus_hits == [1]
+
+    split_tok = copy.deepcopy(bpe_tokenizer)
+    split_tok.split_special_tokens = True
+    ref_split_tok = copy.deepcopy(split_tok)
+    texts = [f"before {_SPECIAL} after"]
+    expected = _reference_text_rows(texts, ref_split_tok, max_length=32, append_eos=True, truncate=True)
+    # Anti-vacuity: encode_batch_fast with encode_special_tokens=False keeps _SPECIAL unsplit.
+    unsplit = _reference_text_rows(texts, bpe_tokenizer, max_length=32, append_eos=True, truncate=True)
+    assert expected != unsplit
+
+    calls: list[int] = []
+    orig_call = PreTrainedTokenizerBase.__call__
+
+    def _record_call(self, *args, **kwargs):
+        calls.append(1)
+        return orig_call(self, *args, **kwargs)
+
+    monkeypatch.setattr(PreTrainedTokenizerBase, "__call__", _record_call)
+    out = build_text_row_processor(
+        split_tok, max_length=32, append_eos=True, truncate=True, include_attention_mask=False
+    )({"text": texts})
+    assert calls == [1]
+    assert out["input_ids"] == expected
 
 
 if __name__ == "__main__":

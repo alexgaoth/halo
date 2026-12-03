@@ -4,7 +4,7 @@ import functools
 from collections.abc import Callable
 from typing import Any
 
-from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase
+from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase, PreTrainedTokenizerFast
 
 from halo.data.chat_render import (
     render_chat_template,
@@ -164,6 +164,26 @@ def _resize_bpe_cache(tokenizer: PreTrainedTokenizer, capacity: int) -> None:
         resize(capacity)
 
 
+def _supports_fast_batch_encode(tokenizer: PreTrainedTokenizer) -> bool:
+    """True when ``tokenizer`` routes plain batch calls straight to Rust ``encode_batch_fast`` without changing ids."""
+    if not isinstance(tokenizer, PreTrainedTokenizerFast):
+        return False
+    cls = type(tokenizer)
+    if cls.__call__ is not PreTrainedTokenizerBase.__call__:
+        return False
+    if cls._encode_plus is not PreTrainedTokenizerFast._encode_plus:
+        return False
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None or not callable(getattr(backend, "encode_batch_fast", None)):
+        return False
+    return (
+        backend.padding is None
+        and backend.truncation is None
+        and not getattr(tokenizer, "split_special_tokens", False)
+        and not getattr(backend, "encode_special_tokens", False)
+    )
+
+
 def build_text_row_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
@@ -179,6 +199,7 @@ def build_text_row_processor(
     add_eos = append_eos and eos_id is not None
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = max(0, max_length - 1) if add_eos else max(0, max_length)
+    fast_batch_encode = _supports_fast_batch_encode(tokenizer)
     batch_encode = isinstance(tokenizer, PreTrainedTokenizerBase)
     resized = False
 
@@ -190,7 +211,12 @@ def build_text_row_processor(
         texts = [text for text in batch.get(text_field, ()) if isinstance(text, str) and text]
         if not texts:
             return {"input_ids": [], "attention_mask": []} if include_attention_mask else {"input_ids": []}
-        if batch_encode:
+        if fast_batch_encode:
+            encoded = [
+                encoding.ids
+                for encoding in tokenizer.backend_tokenizer.encode_batch_fast(texts, add_special_tokens=False)
+            ]
+        elif batch_encode:
             encoded = tokenizer(
                 texts,
                 add_special_tokens=False,
