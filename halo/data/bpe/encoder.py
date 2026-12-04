@@ -17,6 +17,8 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+import pyarrow as pa
 from transformers import PreTrainedTokenizerBase, PreTrainedTokenizerFast
 
 from halo.log import warn_once
@@ -49,6 +51,7 @@ _PATTERN_TO_SCANNER_MODE: dict[str, int] = {
 
 _COMPILE_FLAGS: tuple[str, ...] = ("-O3", "-std=c++17", "-shared", "-fPIC")
 _MAX_SPECIAL_PROBES = 8
+_INT32_MAX = 0x7FFFFFFF
 _UINT32_MAX = 0xFFFFFFFF
 _PROBE_TEXTS: tuple[str, ...] = (
     "",
@@ -165,6 +168,26 @@ def _configure_lib_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_uint32),
     ]
     lib.halo_bpe_encode_batch.restype = ctypes.c_int
+
+    lib.halo_bpe_encode_arrow_batch.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_void_p,
+        ctypes.c_uint8,
+        ctypes.c_uint32,
+        ctypes.c_uint8,
+        ctypes.c_uint64,
+        ctypes.c_uint8,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.halo_bpe_encode_arrow_batch.restype = ctypes.c_int
 
     lib.halo_bpe_scan_debug.argtypes = [
         ctypes.c_uint32,
@@ -440,6 +463,23 @@ def _parse_tables(
     )
 
 
+def _build_arrow_output_table(
+    offsets: np.ndarray,
+    values: np.ndarray,
+    *,
+    include_attention_mask: bool,
+) -> pa.Table:
+    """Build a PyArrow table of ``list<item: int32>`` (or ``large_list`` past int32) columns zero-copy."""
+    offsets_arr = pa.array(offsets)
+    values_arr = pa.array(values)
+    list_cls = pa.ListArray if offsets.dtype == np.int32 else pa.LargeListArray
+    input_ids = list_cls.from_arrays(offsets_arr, values_arr)
+    if include_attention_mask:
+        mask_values = pa.array(np.ones(len(values), dtype=np.int32))
+        return pa.table({"input_ids": input_ids, "attention_mask": list_cls.from_arrays(offsets_arr, mask_values)})
+    return pa.table({"input_ids": input_ids})
+
+
 class Encoder:
     """Native single-threaded byte-level BPE encoder with per-document fallback to HF ``encode_batch_fast``."""
 
@@ -576,6 +616,127 @@ class Encoder:
 
         return result
 
+    def encode_arrow_batch(
+        self,
+        arr: pa.Array,
+        *,
+        truncate: bool,
+        cap: int,
+        add_eos: bool,
+        eos_id: int | None,
+        include_attention_mask: bool,
+    ) -> pa.Table:
+        """Encode a non-null ``string`` or ``large_string`` Arrow array directly into a ``pa.Table`` of ``input_ids``
+        (and ``attention_mask`` when requested), dropping empty strings and empty post-truncation rows."""
+        if self._handle is None:
+            raise RuntimeError("Encoder has been closed.")
+        if arr.null_count > 0:
+            raise ValueError("encode_arrow_batch requires a non-null Arrow string array.")
+        if not (pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type)):
+            raise TypeError(f"encode_arrow_batch requires a string or large_string array, got {arr.type}.")
+        if truncate and cap < 0:
+            raise ValueError(f"cap must be non-negative when truncate is True, got {cap}.")
+        if add_eos and eos_id is None:
+            raise ValueError("eos_id must be provided when add_eos is True.")
+
+        n_docs = len(arr)
+        is_large = pa.types.is_large_string(arr.type)
+        offset_width = 8 if is_large else 4
+        offset_dtype = np.int64 if is_large else np.int32
+        arr_offset = arr.offset
+        if n_docs > 0:
+            _, offsets_buf, values_buf = arr.buffers()
+            offsets_np = np.frombuffer(offsets_buf, dtype=offset_dtype)
+            total_bytes = int(offsets_np[arr_offset + n_docs]) - int(offsets_np[arr_offset])
+        else:
+            offsets_buf = values_buf = None
+            total_bytes = 0
+        if total_bytes == 0:
+            self.total_docs += n_docs
+            return _build_arrow_output_table(
+                np.zeros(1, dtype=np.int32),
+                np.empty(0, dtype=np.int32),
+                include_attention_mask=include_attention_mask,
+            )
+
+        if truncate:
+            max_tokens = min(total_bytes, n_docs * cap) + (n_docs if add_eos else 0)
+        else:
+            max_tokens = total_bytes + (n_docs if add_eos else 0)
+
+        out_ids = np.empty(max_tokens, dtype=np.int32)
+        out_offsets = np.empty(n_docs + 1, dtype=np.int64)
+        fb_orig_indices = np.empty(n_docs, dtype=np.uint32)
+        fb_out_slots = np.empty(n_docs, dtype=np.uint32)
+        out_kept = ctypes.c_uint32(0)
+        out_num_fallbacks = ctypes.c_uint32(0)
+
+        c_data = (
+            ctypes.cast(ctypes.c_void_p(values_buf.address), ctypes.POINTER(ctypes.c_uint8))
+            if (values_buf is not None and values_buf.size > 0)
+            else None
+        )
+        c_doc_offsets = ctypes.c_void_p(offsets_buf.address + arr_offset * offset_width)
+        c_out_ids = out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if max_tokens > 0 else None
+
+        rc = self._lib.halo_bpe_encode_arrow_batch(
+            self._handle,
+            c_data,
+            c_doc_offsets,
+            offset_width,
+            n_docs,
+            int(truncate),
+            cap if truncate else 0,
+            int(add_eos),
+            int(eos_id) if add_eos else 0,
+            c_out_ids,
+            max_tokens,
+            out_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            ctypes.byref(out_kept),
+            fb_orig_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            fb_out_slots.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            ctypes.byref(out_num_fallbacks),
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"halo_bpe_encode_arrow_batch failed with code {rc} "
+                "(native BPE encoder out of memory or invalid batch arguments)."
+            )
+
+        kept = out_kept.value
+        n_fallbacks = out_num_fallbacks.value
+        self.total_docs += n_docs
+        self.fallback_docs += n_fallbacks
+
+        if n_fallbacks == 0:
+            total_tokens = int(out_offsets[kept])
+            off_slice = out_offsets[: kept + 1]
+            final_offsets = off_slice.astype(np.int32) if total_tokens <= _INT32_MAX else off_slice.copy()
+            final_ids = out_ids[:total_tokens].copy() if total_tokens < len(out_ids) else out_ids
+            return _build_arrow_output_table(
+                final_offsets,
+                final_ids,
+                include_attention_mask=include_attention_mask,
+            )
+
+        spliced_offsets, spliced_ids = self._splice_fallbacks(
+            arr,
+            out_ids,
+            out_offsets,
+            kept,
+            fb_orig_indices[:n_fallbacks],
+            fb_out_slots[:n_fallbacks],
+            truncate=truncate,
+            cap=cap,
+            add_eos=add_eos,
+            eos_id=eos_id,
+        )
+        return _build_arrow_output_table(
+            spliced_offsets,
+            spliced_ids,
+            include_attention_mask=include_attention_mask,
+        )
+
     def reset_stats(self) -> None:
         """Reset document and fallback counters."""
         self.total_docs = 0
@@ -589,6 +750,52 @@ class Encoder:
 
     def __del__(self) -> None:
         self.close()
+
+    def _splice_fallbacks(
+        self,
+        arr: pa.Array,
+        native_ids: np.ndarray,
+        native_offsets: np.ndarray,
+        kept: int,
+        fb_orig_indices: np.ndarray,
+        fb_out_slots: np.ndarray,
+        *,
+        truncate: bool,
+        cap: int,
+        add_eos: bool,
+        eos_id: int | None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        fb_texts = [arr[int(idx)].as_py() for idx in fb_orig_indices]
+        fb_encodings = self._backend.encode_batch_fast(fb_texts, add_special_tokens=False)
+
+        lengths = np.diff(native_offsets[: kept + 1])
+        segments: list[np.ndarray] = []
+        src_slot = 0
+        for fb_slot_val, enc in zip(fb_out_slots, fb_encodings, strict=True):
+            fb_slot = int(fb_slot_val)
+            span_start, span_end = int(native_offsets[src_slot]), int(native_offsets[fb_slot])
+            if span_end > span_start:
+                segments.append(native_ids[span_start:span_end])
+            ids = enc.ids[:cap] if truncate else enc.ids
+            if add_eos:
+                ids.append(eos_id)
+            lengths[fb_slot] = len(ids)
+            if ids:
+                segments.append(np.asarray(ids, dtype=np.int32))
+            src_slot = fb_slot + 1
+
+        tail_start, tail_end = int(native_offsets[src_slot]), int(native_offsets[kept])
+        if tail_end > tail_start:
+            segments.append(native_ids[tail_start:tail_end])
+
+        lengths = lengths[lengths > 0]
+        spliced_total = int(lengths.sum())
+        out_dtype = np.int32 if spliced_total <= _INT32_MAX else np.int64
+        spliced_offsets = np.empty(len(lengths) + 1, dtype=out_dtype)
+        spliced_offsets[0] = 0
+        np.cumsum(lengths, dtype=out_dtype, out=spliced_offsets[1:])
+        spliced_ids = np.concatenate(segments) if segments else np.empty(0, dtype=np.int32)
+        return spliced_offsets, spliced_ids
 
 
 def _build_probe_texts(cfg: dict[str, Any]) -> list[str]:
