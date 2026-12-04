@@ -4,6 +4,8 @@ import functools
 from collections.abc import Callable
 from typing import Any
 
+import pyarrow as pa
+from datasets.formatting.formatting import LazyBatch
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase
 
 from halo.data.bpe.encoder import (
@@ -169,6 +171,23 @@ def _resize_bpe_cache(tokenizer: PreTrainedTokenizer, capacity: int) -> None:
         resize(capacity)
 
 
+def _find_arrow_text_column(batch: Any, text_field: str) -> pa.Array | None:
+    """Return a non-null ``string`` or ``large_string`` Arrow array for ``text_field``, or None for the Python path."""
+    if not isinstance(batch, LazyBatch):
+        return None
+    pa_table = batch.pa_table
+    if text_field not in pa_table.column_names:
+        return None
+    col = pa_table.column(text_field)
+    if col.null_count > 0:
+        return None
+    if not (pa.types.is_string(col.type) or pa.types.is_large_string(col.type)):
+        return None
+    if isinstance(col, pa.ChunkedArray):
+        col = col.chunk(0) if col.num_chunks == 1 else col.combine_chunks()
+    return col
+
+
 def build_text_row_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
@@ -176,7 +195,7 @@ def build_text_row_processor(
     append_eos: bool = True,
     truncate: bool = True,
     include_attention_mask: bool = True,
-) -> Callable[[dict[str, list[Any]]], dict[str, list[list[int]]]]:
+) -> Callable[[dict[str, list[Any]] | LazyBatch], dict[str, list[list[int]]] | pa.Table]:
     """Batched map for raw-text (pretraining) documents: appends a trailing EOS per document so packing keeps
     boundaries, and drops empty/non-string texts and rows whose final ``input_ids`` is empty. ``truncate=False`` when
     packing leaves overflow to the strategy (``bfd_split`` keeps it, ``bfd`` drops it)."""
@@ -190,14 +209,25 @@ def build_text_row_processor(
     native_encoder_key = resolve_cached_encoder_key(tokenizer)
     resized = False
 
-    def process_batch(batch: dict[str, list[Any]]) -> dict[str, list[list[int]]]:
+    def process_batch(batch: dict[str, list[Any]] | LazyBatch) -> dict[str, list[list[int]]] | pa.Table:
         nonlocal resized
-        texts = [text for text in batch.get(text_field, ()) if isinstance(text, str) and text]
-        if not texts:
-            return {"input_ids": [], "attention_mask": []} if include_attention_mask else {"input_ids": []}
         native_encoder = (
             resolve_cached_encoder(native_encoder_key, tokenizer) if native_encoder_key is not None else None
         )
+        if native_encoder is not None:
+            arrow_texts = _find_arrow_text_column(batch, text_field)
+            if arrow_texts is not None:
+                return native_encoder.encode_arrow_batch(
+                    arrow_texts,
+                    truncate=truncate,
+                    cap=cap,
+                    add_eos=add_eos,
+                    eos_id=eos_id,
+                    include_attention_mask=include_attention_mask,
+                )
+        texts = [text for text in batch.get(text_field, ()) if isinstance(text, str) and text]
+        if not texts:
+            return {"input_ids": [], "attention_mask": []} if include_attention_mask else {"input_ids": []}
         if native_encoder is not None:
             encoded = native_encoder.encode_batch(texts)
         else:

@@ -75,6 +75,43 @@ struct Buf {
     }
 };
 
+struct OutSink {
+    Buf<int32_t>* grow = nullptr;
+    int32_t* data = nullptr;
+    size_t len = 0;
+    size_t cap = 0;
+    size_t doc_limit = SIZE_MAX;
+
+    inline bool push_back(int32_t v) {
+        if (grow) return grow->push_back(v);
+        if (len >= doc_limit) return true;
+        if (__builtin_expect(len >= cap, 0)) return false;
+        data[len++] = v;
+        return true;
+    }
+
+    inline bool append(const int32_t* src, size_t n) {
+        if (grow) return grow->append(src, n);
+        if (len >= doc_limit) return true;
+        size_t take = doc_limit - len;
+        if (n < take) take = n;
+        if (__builtin_expect(len + take > cap, 0)) return false;
+        std::memcpy(data + len, src, take * sizeof(int32_t));
+        len += take;
+        return true;
+    }
+
+    inline size_t current_len() const { return grow ? grow->len : len; }
+
+    inline void rewind(size_t pos) {
+        if (grow) {
+            grow->len = pos;
+        } else {
+            len = pos;
+        }
+    }
+};
+
 uint8_t g_bmp_class[65536];
 uint32_t g_astral_start = UNICODE_RANGE_COUNT;
 
@@ -469,6 +506,24 @@ static inline bool scan_next_piece(
     }
 }
 
+static inline bool validate_remaining_tail(
+    const uint8_t* s, uint32_t pos, uint32_t end, bool has_nfc
+) {
+    while (pos < end) {
+        uint8_t b = s[pos];
+        if (__builtin_expect(b < 0x80u, 1)) {
+            if (has_nfc && !(g_bmp_class[b] & BIT_NFC_INERT)) return false;
+            ++pos;
+        } else {
+            uint32_t cp = 0, clen = 0;
+            uint8_t cls = 0;
+            if (!next_cp(s, pos, end, cp, clen, cls, has_nfc)) return false;
+            pos += clen;
+        }
+    }
+    return true;
+}
+
 static inline uint64_t hash_pair(uint64_t key, uint32_t shift) {
     return ((key ^ (key >> 32)) * 0x9E3779B97F4A7C15ULL) >> shift;
 }
@@ -564,6 +619,7 @@ struct BpeEncoder {
     uint32_t cache_entries = 0;
 
     Buf<int32_t> out_ids;
+    Buf<int32_t> scratch_piece_ids;
     Buf<int32_t> scratch_syms;
     Buf<uint32_t> scratch_prev;
     Buf<uint32_t> scratch_next;
@@ -1000,24 +1056,25 @@ struct BpeEncoder {
             }
         }
 
+        scratch_piece_ids.clear();
         for (uint32_t i = 0; i != UINT32_MAX; i = nxt_arr[i]) {
-            if (!out_ids.push_back(syms[i])) {
+            if (!scratch_piece_ids.push_back(syms[i])) {
                 oom = true;
                 return;
             }
         }
     }
 
-    __attribute__((noinline)) void encode_piece(const uint8_t* ptr, uint32_t len) {
+    __attribute__((noinline)) void encode_piece(const uint8_t* ptr, uint32_t len, OutSink& out) {
         if (len == 1u) {
-            if (!out_ids.push_back(byte_token_ids[ptr[0]])) oom = true;
+            if (!out.push_back(byte_token_ids[ptr[0]])) oom = true;
             return;
         }
         // Under ignore_merges, a piece present whole in model.vocab emits directly before any merge.
         if (ignore_merges && vocab_table) {
             int32_t vid = 0;
             if (lookup_vocab(ptr, len, vid)) {
-                if (!out_ids.push_back(vid)) oom = true;
+                if (!out.push_back(vid)) oom = true;
                 return;
             }
         }
@@ -1027,10 +1084,10 @@ struct BpeEncoder {
             uint32_t r = 0;
             int32_t m = 0;
             if (lookup_merge(b0, b1, r, m)) {
-                if (!out_ids.push_back(m)) oom = true;
+                if (!out.push_back(m)) oom = true;
             } else {
                 int32_t pair[2] = {b0, b1};
-                if (!out_ids.append(pair, 2u)) oom = true;
+                if (!out.append(pair, 2u)) oom = true;
             }
             return;
         }
@@ -1045,31 +1102,29 @@ struct BpeEncoder {
                 if (slot.hash_tag == 0u) break;
                 if (slot.hash_tag == tag && slot.key_len == len &&
                     std::memcmp(cache_keys.data + slot.key_off, ptr, len) == 0) {
-                    if (!out_ids.append(cache_ids.data + slot.ids_off, slot.ids_len)) oom = true;
+                    if (!out.append(cache_ids.data + slot.ids_off, slot.ids_len)) oom = true;
                     return;
                 }
                 idx = (idx + 1u) & kCacheMask;
             }
 
-            size_t before = out_ids.len;
+            int32_t tmp[kSmallPieceLimit];
+            const int32_t* piece_ids = nullptr;
+            uint32_t n_out = 0;
             if (len <= kSmallPieceLimit) {
-                int32_t tmp[kSmallPieceLimit];
-                uint32_t n_out = 0;
                 bpe_small(ptr, len, tmp, n_out);
-                if (!out_ids.append(tmp, n_out)) {
-                    oom = true;
-                    return;
-                }
+                piece_ids = tmp;
             } else {
                 bpe_large(ptr, len);
                 if (oom) return;
+                piece_ids = scratch_piece_ids.data;
+                n_out = (uint32_t)scratch_piece_ids.len;
             }
 
             if (cache_entries < kCacheMaxEntries) {
-                uint32_t n_out = (uint32_t)(out_ids.len - before);
                 uint32_t key_off = (uint32_t)cache_keys.len;
                 uint32_t ids_off = (uint32_t)cache_ids.len;
-                if (!cache_keys.append(ptr, len) || !cache_ids.append(out_ids.data + before, n_out)) {
+                if (!cache_keys.append(ptr, len) || !cache_ids.append(piece_ids, n_out)) {
                     cache_keys.len = key_off;
                     cache_ids.len = ids_off;
                     oom = true;
@@ -1078,28 +1133,41 @@ struct BpeEncoder {
                 cache_slots[idx] = CacheSlot{tag, key_off, ids_off, (uint16_t)len, (uint16_t)n_out};
                 ++cache_entries;
             }
+
+            if (!out.append(piece_ids, n_out)) oom = true;
             return;
         }
 
         bpe_large(ptr, len);
+        if (oom) return;
+        if (!out.append(scratch_piece_ids.data, scratch_piece_ids.len)) oom = true;
     }
 
     template <uint32_t Mode>
-    bool encode_doc_impl(const uint8_t* data, uint32_t len) {
+    __attribute__((noinline)) bool encode_doc_impl(
+        const uint8_t* data, uint32_t len, bool truncate, OutSink& sink
+    ) {
         if (len == 0u) return true;
         if (contains_added_token(data, len)) return false;
 
-        size_t doc_start = out_ids.len;
+        size_t doc_start = sink.current_len();
         uint32_t pos = 0;
         while (pos < len) {
+            if (__builtin_expect(truncate && sink.len >= sink.doc_limit, 0)) {
+                if (!validate_remaining_tail(data, pos, len, has_nfc)) {
+                    sink.rewind(doc_start);
+                    return false;
+                }
+                return true;
+            }
             uint32_t piece_end = 0;
             if (!scan_next_piece<Mode>(data, pos, len, piece_end, has_nfc)) {
-                out_ids.len = doc_start;
+                sink.rewind(doc_start);
                 return false;
             }
-            encode_piece(data + pos, piece_end - pos);
+            encode_piece(data + pos, piece_end - pos, sink);
             if (__builtin_expect(oom, 0)) {
-                out_ids.len = doc_start;
+                sink.rewind(doc_start);
                 return false;
             }
             pos = piece_end;
@@ -1107,7 +1175,15 @@ struct BpeEncoder {
         return true;
     }
 
-    template <uint32_t Mode>
+    using EncodeDocFn = bool (BpeEncoder::*)(const uint8_t*, uint32_t, bool, OutSink&);
+
+    EncodeDocFn resolve_doc_encoder() const {
+        if (scanner_mode == SCANNER_QWEN2) return &BpeEncoder::encode_doc_impl<SCANNER_QWEN2>;
+        if (scanner_mode == SCANNER_O200K) return &BpeEncoder::encode_doc_impl<SCANNER_O200K>;
+        if (scanner_mode == SCANNER_TEKKEN) return &BpeEncoder::encode_doc_impl<SCANNER_TEKKEN>;
+        return nullptr;
+    }
+
     int encode_batch_impl(
         const uint8_t* data,
         const uint64_t* doc_offsets,
@@ -1116,6 +1192,11 @@ struct BpeEncoder {
         uint8_t* out_fallback_flags,
         uint32_t& n_fallbacks
     ) {
+        EncodeDocFn doc_fn = resolve_doc_encoder();
+        if (!doc_fn) return -1;
+        OutSink sink{};
+        sink.grow = &out_ids;
+
         out_token_offsets[0] = 0;
         for (uint32_t i = 0; i < num_docs; ++i) {
             uint64_t start = doc_offsets[i];
@@ -1124,7 +1205,7 @@ struct BpeEncoder {
             if (dlen > 0x7FFFFFFFull) {
                 out_fallback_flags[i] = 1u;
                 ++n_fallbacks;
-            } else if (dlen == 0u || encode_doc_impl<Mode>(data + start, (uint32_t)dlen)) {
+            } else if (dlen == 0u || (this->*doc_fn)(data + start, (uint32_t)dlen, false, sink)) {
                 out_fallback_flags[i] = 0u;
             } else {
                 if (oom) {
@@ -1136,6 +1217,81 @@ struct BpeEncoder {
             }
             out_token_offsets[i + 1u] = (uint64_t)out_ids.len;
         }
+        return 0;
+    }
+
+    int encode_arrow_batch_impl(
+        const uint8_t* data,
+        const void* doc_offsets,
+        uint8_t offset_width,
+        uint32_t num_docs,
+        bool truncate,
+        uint64_t cap,
+        bool add_eos,
+        int32_t eos_id,
+        int32_t* out_ids_buf,
+        uint64_t out_ids_cap,
+        int64_t* out_token_offsets,
+        uint32_t& out_num_kept_docs,
+        uint32_t* out_fallback_orig_indices,
+        uint32_t* out_fallback_out_slots,
+        uint32_t& out_num_fallbacks
+    ) {
+        EncodeDocFn doc_fn = resolve_doc_encoder();
+        if (!doc_fn) return -1;
+        OutSink sink{};
+        sink.data = out_ids_buf;
+        sink.cap = (size_t)out_ids_cap;
+
+        const int32_t* off32 = (offset_width == 4u) ? static_cast<const int32_t*>(doc_offsets) : nullptr;
+        const int64_t* off64 = (offset_width == 8u) ? static_cast<const int64_t*>(doc_offsets) : nullptr;
+
+        uint32_t kept = 0;
+        uint32_t n_fallbacks = 0;
+        out_token_offsets[0] = 0;
+
+        for (uint32_t i = 0; i < num_docs; ++i) {
+            int64_t start = off32 ? (int64_t)off32[i] : off64[i];
+            int64_t end = off32 ? (int64_t)off32[i + 1u] : off64[i + 1u];
+            if (start < 0 || end < start || (end > start && !data)) return -1;
+            uint64_t dlen = (uint64_t)(end - start);
+            if (dlen == 0u) continue;
+
+            size_t doc_start = sink.len;
+            if (truncate) {
+                sink.doc_limit =
+                    (cap < (uint64_t)(SIZE_MAX - doc_start)) ? (doc_start + (size_t)cap) : SIZE_MAX;
+            } else {
+                sink.doc_limit = SIZE_MAX;
+            }
+
+            bool ok = false;
+            if (dlen <= 0x7FFFFFFFull) {
+                ok = (this->*doc_fn)(data + start, (uint32_t)dlen, truncate, sink);
+            }
+
+            if (ok) {
+                if (add_eos) {
+                    sink.doc_limit = SIZE_MAX;
+                    if (!sink.push_back(eos_id)) return -1;
+                }
+                if (sink.len > doc_start) {
+                    out_token_offsets[kept + 1u] = (int64_t)sink.len;
+                    ++kept;
+                }
+            } else {
+                if (oom) return -1;
+                sink.len = doc_start;
+                out_fallback_orig_indices[n_fallbacks] = i;
+                out_fallback_out_slots[n_fallbacks] = kept;
+                ++n_fallbacks;
+                out_token_offsets[kept + 1u] = (int64_t)doc_start;
+                ++kept;
+            }
+        }
+
+        out_num_kept_docs = kept;
+        out_num_fallbacks = n_fallbacks;
         return 0;
     }
 };
@@ -1246,24 +1402,68 @@ int halo_bpe_encode_batch(
     enc->out_ids.clear();
 
     uint32_t n_fallbacks = 0;
-    int rc = -1;
-    if (enc->scanner_mode == SCANNER_QWEN2) {
-        rc = enc->encode_batch_impl<SCANNER_QWEN2>(
-            data, doc_offsets, num_docs, out_token_offsets, out_fallback_flags, n_fallbacks
-        );
-    } else if (enc->scanner_mode == SCANNER_O200K) {
-        rc = enc->encode_batch_impl<SCANNER_O200K>(
-            data, doc_offsets, num_docs, out_token_offsets, out_fallback_flags, n_fallbacks
-        );
-    } else if (enc->scanner_mode == SCANNER_TEKKEN) {
-        rc = enc->encode_batch_impl<SCANNER_TEKKEN>(
-            data, doc_offsets, num_docs, out_token_offsets, out_fallback_flags, n_fallbacks
-        );
-    }
+    int rc = enc->encode_batch_impl(
+        data, doc_offsets, num_docs, out_token_offsets, out_fallback_flags, n_fallbacks
+    );
     if (rc != 0) return rc;
 
     *out_ids_ptr = (enc->out_ids.len == 0u) ? nullptr : enc->out_ids.data;
     *out_total_ids = (uint64_t)enc->out_ids.len;
+    *out_num_fallbacks = n_fallbacks;
+    return 0;
+}
+
+int halo_bpe_encode_arrow_batch(
+    void* handle,
+    const uint8_t* data,
+    const void* doc_offsets,
+    uint8_t offset_width,
+    uint32_t num_docs,
+    uint8_t truncate,
+    uint64_t cap,
+    uint8_t add_eos,
+    int32_t eos_id,
+    int32_t* out_ids,
+    uint64_t out_ids_cap,
+    int64_t* out_token_offsets,
+    uint32_t* out_num_kept_docs,
+    uint32_t* out_fallback_orig_indices,
+    uint32_t* out_fallback_out_slots,
+    uint32_t* out_num_fallbacks
+) {
+    if (!handle || (num_docs > 0u && !doc_offsets) || (out_ids_cap > 0u && !out_ids) ||
+        !out_token_offsets || !out_num_kept_docs ||
+        (num_docs > 0u && (!out_fallback_orig_indices || !out_fallback_out_slots)) ||
+        !out_num_fallbacks) {
+        return -1;
+    }
+    if (offset_width != 4u && offset_width != 8u) return -1;
+
+    BpeEncoder* enc = static_cast<BpeEncoder*>(handle);
+    enc->oom = false;
+
+    uint32_t kept = 0;
+    uint32_t n_fallbacks = 0;
+    int rc = enc->encode_arrow_batch_impl(
+        data,
+        doc_offsets,
+        offset_width,
+        num_docs,
+        truncate != 0u,
+        cap,
+        add_eos != 0u,
+        eos_id,
+        out_ids,
+        out_ids_cap,
+        out_token_offsets,
+        kept,
+        out_fallback_orig_indices,
+        out_fallback_out_slots,
+        n_fallbacks
+    );
+    if (rc != 0) return rc;
+
+    *out_num_kept_docs = kept;
     *out_num_fallbacks = n_fallbacks;
     return 0;
 }

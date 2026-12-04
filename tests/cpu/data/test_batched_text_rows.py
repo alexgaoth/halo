@@ -9,7 +9,8 @@ import subprocess
 
 import pyarrow as pa
 import pytest
-from datasets import Dataset
+from datasets import Dataset, Features, List, Value
+from datasets.formatting.formatting import LazyBatch, PythonFormatter
 from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
 from transformers import AutoTokenizer, PreTrainedTokenizerBase, PreTrainedTokenizerFast
 
@@ -851,6 +852,110 @@ def test_gigatoken_proxy_bypasses_native_encoder_on_qwen2(qwen2_tokenizer, tmp_p
     )
     assert calls and all(calls)
     assert gt_out[:] == native_out[:]
+
+
+def test_native_arrow_io_fast_path_chunked_large_and_null_fallback(qwen2_tokenizer, monkeypatch):
+    """Non-null ``LazyBatch`` Arrow inputs (chunked arrays, ``large_string``) enter ``encode_arrow_batch`` and return
+    a schema-identical ``pa.Table``; nulls and plain dicts stay on the Python path."""
+    arrow_calls: list[int] = []
+    py_calls: list[int] = []
+    orig_arrow = Encoder.encode_arrow_batch
+    orig_py = Encoder.encode_batch
+
+    def _rec_arrow(self, arr, **kwargs):
+        arrow_calls.append(len(arr))
+        return orig_arrow(self, arr, **kwargs)
+
+    def _rec_py(self, texts):
+        py_calls.append(len(texts))
+        return orig_py(self, texts)
+
+    monkeypatch.setattr(Encoder, "encode_arrow_batch", _rec_arrow)
+    monkeypatch.setattr(Encoder, "encode_batch", _rec_py)
+
+    proc = build_text_row_processor(
+        qwen2_tokenizer, max_length=16, append_eos=True, truncate=True, include_attention_mask=False
+    )
+    texts = [
+        "The quick brown fox jumps over the lazy dog.",
+        "",
+        f"contains {_SPECIAL} and {_ADDED}",
+        "combining mark e\u0301 fallback",
+        "Short.",
+    ]
+    expected = _reference_text_rows(texts, qwen2_tokenizer, max_length=16, append_eos=True, truncate=True)
+    expected_schema = Features({"input_ids": List(Value("int32"))}).arrow_schema
+
+    # 1) LazyBatch with multi-chunk ChunkedArray enters Arrow path.
+    chunked = pa.chunked_array([pa.array(texts[:2]), pa.array(texts[2:])])
+    lazy_batch = LazyBatch(pa.table({"text": chunked}), PythonFormatter())
+    out_lazy = proc(lazy_batch)
+    assert isinstance(out_lazy, pa.Table)
+    assert out_lazy.schema == expected_schema
+    assert out_lazy.column("input_ids").to_pylist() == expected
+    assert arrow_calls == [len(texts)] and py_calls == []
+
+    # 2) Sliced large_string LazyBatch enters Arrow path.
+    large_tbl = pa.table({"text": pa.array(["skip", *texts, "skip"], type=pa.large_string())}).slice(1, len(texts))
+    out_large = proc(LazyBatch(large_tbl, PythonFormatter()))
+    assert isinstance(out_large, pa.Table)
+    assert out_large.schema == expected_schema
+    assert out_large.column("input_ids").to_pylist() == expected
+    assert len(arrow_calls) == 2 and py_calls == []
+
+    # 3) Null-bearing LazyBatch falls back cleanly to Python path and matches reference.
+    null_texts = ["The quick brown fox.", None, "", "Short."]
+    null_lazy = LazyBatch(pa.table({"text": pa.array(null_texts)}), PythonFormatter())
+    out_null = proc(null_lazy)
+    assert isinstance(out_null, dict)
+    assert out_null["input_ids"] == _reference_text_rows(
+        null_texts, qwen2_tokenizer, max_length=16, append_eos=True, truncate=True
+    )
+    assert len(arrow_calls) == 2 and len(py_calls) == 1
+
+    # 4) Plain Mapping of lists stays on Python path.
+    out_dict = proc({"text": texts})
+    assert isinstance(out_dict, dict)
+    assert out_dict["input_ids"] == expected
+    assert len(arrow_calls) == 2 and len(py_calls) == 2
+
+
+@pytest.mark.parametrize("pack_sequences", [False, True], ids=["unpacked", "packed"])
+@pytest.mark.parametrize("num_proc", [1, 2], ids=["proc1", "proc2"])
+def test_native_arrow_io_end_to_end_tokenize_dataset(qwen2_tokenizer, pack_sequences, num_proc, tmp_path, monkeypatch):
+    """End-to-end ``tokenize_dataset`` on a non-null dataset hits the Arrow fast path and matches HF bit-for-bit."""
+    non_null_texts = [t for t in _NATIVE_INTEGRATION_TEXTS if t is not None] * 4
+    dataset = Dataset.from_dict({"text": non_null_texts})
+    config = PreprocessingConfig(
+        model_name_or_path="fake/qwen2",
+        mode="text",
+        max_length=16,
+        pack_sequences=pack_sequences,
+        num_proc=num_proc,
+    )
+
+    arrow_calls: list[int] = []
+    if num_proc == 1:
+        orig_arrow = Encoder.encode_arrow_batch
+
+        def _rec_arrow(self, arr, **kwargs):
+            arrow_calls.append(len(arr))
+            return orig_arrow(self, arr, **kwargs)
+
+        monkeypatch.setattr(Encoder, "encode_arrow_batch", _rec_arrow)
+
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "native_arrow"))
+    native_out = tokenize_dataset(dataset, qwen2_tokenizer, config)
+    if num_proc == 1:
+        assert arrow_calls, "Expected non-null tokenize_dataset to invoke encode_arrow_batch"
+
+    monkeypatch.setattr(text_rows, "resolve_cached_encoder_key", lambda tok: None)
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_ref"))
+    hf_out = tokenize_dataset(dataset, qwen2_tokenizer, config)
+
+    assert native_out.column_names == hf_out.column_names
+    assert native_out.data.schema == hf_out.data.schema
+    assert native_out[:] == hf_out[:]
 
 
 if __name__ == "__main__":

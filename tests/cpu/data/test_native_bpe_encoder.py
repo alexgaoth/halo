@@ -14,6 +14,7 @@ import subprocess
 import time
 from pathlib import Path
 
+import pyarrow as pa
 import pytest
 from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
@@ -592,6 +593,279 @@ def test_warm_native_bpe_build_failing_compile_raises_with_stderr(tmp_path, monk
             build_shared_library(cache_dir)
 
     assert not list(cache_dir.glob("*.so")) and bpe_encoder._warm_build is None
+
+
+def _reference_arrow_rows(
+    tokenizer: PreTrainedTokenizerFast,
+    texts: list[str],
+    *,
+    truncate: bool,
+    cap: int,
+    add_eos: bool,
+    eos_id: int | None,
+) -> list[list[int]]:
+    non_empty = [t for t in texts if t]
+    if not non_empty:
+        return []
+    out: list[list[int]] = []
+    for enc in tokenizer.backend_tokenizer.encode_batch_fast(non_empty, add_special_tokens=False):
+        ids = enc.ids[:cap] if truncate else list(enc.ids)
+        if add_eos:
+            ids.append(eos_id)
+        if ids:
+            out.append(ids)
+    return out
+
+
+@pytest.mark.parametrize("arrow_type", [pa.string(), pa.large_string()], ids=["string", "large_string"])
+@pytest.mark.parametrize("include_attention_mask", [False, True], ids=["no-mask", "with-mask"])
+@pytest.mark.parametrize(
+    "truncate,cap,add_eos", [(False, 0, False), (False, 0, True), (True, 5, True), (True, 0, False), (True, 0, True)]
+)
+def test_arrow_batch_parity_sliced_and_schema(
+    synthetic_qwen2_tokenizer, arrow_type, include_attention_mask, truncate, cap, add_eos
+):
+    enc = try_build(synthetic_qwen2_tokenizer)
+    assert isinstance(enc, Encoder)
+    eos_id = synthetic_qwen2_tokenizer.eos_token_id
+    try:
+        # Prefix/suffix elements ensure arr.offset > 0 on the slice.
+        full_texts = ["prefix_ignored", "", *_ADVERSARIAL_FAST_TEXTS, "", "suffix_ignored"]
+        full_arr = pa.array(full_texts, type=arrow_type)
+        sliced = full_arr.slice(1, len(full_texts) - 2)
+        assert sliced.offset == 1
+
+        tbl = enc.encode_arrow_batch(
+            sliced,
+            truncate=truncate,
+            cap=cap,
+            add_eos=add_eos,
+            eos_id=eos_id if add_eos else None,
+            include_attention_mask=include_attention_mask,
+        )
+        assert isinstance(tbl, pa.Table)
+        expected_ids = _reference_arrow_rows(
+            synthetic_qwen2_tokenizer,
+            full_texts[1:-1],
+            truncate=truncate,
+            cap=cap,
+            add_eos=add_eos,
+            eos_id=eos_id,
+        )
+        assert tbl.column("input_ids").to_pylist() == expected_ids
+        assert tbl.schema.field("input_ids").type == pa.list_(pa.field("item", pa.int32()))
+        if include_attention_mask:
+            assert tbl.column_names == ["input_ids", "attention_mask"]
+            assert tbl.column("attention_mask").to_pylist() == [[1] * len(ids) for ids in expected_ids]
+            assert tbl.schema.field("attention_mask").type == pa.list_(pa.field("item", pa.int32()))
+        else:
+            assert tbl.column_names == ["input_ids"]
+        assert enc.fallback_docs == 0
+
+        # Empty array and all-empty-strings array produce 0-row tables with exact schema.
+        for empty_arr in (pa.array([], type=arrow_type), pa.array(["", ""], type=arrow_type)):
+            empty_tbl = enc.encode_arrow_batch(
+                empty_arr,
+                truncate=truncate,
+                cap=cap,
+                add_eos=add_eos,
+                eos_id=eos_id if add_eos else None,
+                include_attention_mask=include_attention_mask,
+            )
+            assert empty_tbl.num_rows == 0
+            assert empty_tbl.schema == tbl.schema
+    finally:
+        enc.close()
+
+
+def test_arrow_batch_buffer_ownership_across_batches_and_close(synthetic_qwen2_tokenizer):
+    """Returned Arrow tables own their buffers and remain intact across subsequent batches and encoder close."""
+    enc = try_build(synthetic_qwen2_tokenizer)
+    assert isinstance(enc, Encoder)
+    eos_id = synthetic_qwen2_tokenizer.eos_token_id
+    batch_a = ["The quick brown fox jumps over the lazy dog.", "Alpha beta gamma delta."]
+    batch_b = ["Completely different content 1234567890!", "Short.", "Another row 🚀🔥"]
+    expected_a = _reference_arrow_rows(
+        synthetic_qwen2_tokenizer, batch_a, truncate=False, cap=0, add_eos=True, eos_id=eos_id
+    )
+    expected_b = _reference_arrow_rows(
+        synthetic_qwen2_tokenizer, batch_b, truncate=False, cap=0, add_eos=True, eos_id=eos_id
+    )
+
+    tbl_a = enc.encode_arrow_batch(
+        pa.array(batch_a), truncate=False, cap=0, add_eos=True, eos_id=eos_id, include_attention_mask=True
+    )
+    tbl_b = enc.encode_arrow_batch(
+        pa.array(batch_b), truncate=False, cap=0, add_eos=True, eos_id=eos_id, include_attention_mask=True
+    )
+    enc.close()
+
+    assert tbl_a.column("input_ids").to_pylist() == expected_a
+    assert tbl_a.column("attention_mask").to_pylist() == [[1] * len(ids) for ids in expected_a]
+    assert tbl_b.column("input_ids").to_pylist() == expected_b
+
+
+def test_arrow_batch_fallback_splicing_positions_and_tail_validation(synthetic_qwen2_tokenizer, monkeypatch):
+    """Fallbacks at start, middle, adjacent, end, and past a truncation boundary splice with exact HF parity;
+    a zero-fallback batch skips splicing completely."""
+    enc = try_build(synthetic_qwen2_tokenizer)
+    assert isinstance(enc, Encoder)
+    eos_id = synthetic_qwen2_tokenizer.eos_token_id
+    try:
+        # Zero-fallback batch must not invoke _splice_fallbacks.
+        orig_splice = enc._splice_fallbacks
+
+        def _forbid_splice(*args, **kwargs):
+            raise AssertionError("_splice_fallbacks should not run when n_fallbacks == 0")
+
+        monkeypatch.setattr(enc, "_splice_fallbacks", _forbid_splice)
+        clean_tbl = enc.encode_arrow_batch(
+            pa.array(["clean one", "", "clean two"]),
+            truncate=True,
+            cap=8,
+            add_eos=True,
+            eos_id=eos_id,
+            include_attention_mask=False,
+        )
+        assert clean_tbl.column("input_ids").to_pylist() == _reference_arrow_rows(
+            synthetic_qwen2_tokenizer,
+            ["clean one", "", "clean two"],
+            truncate=True,
+            cap=8,
+            add_eos=True,
+            eos_id=eos_id,
+        )
+        monkeypatch.setattr(enc, "_splice_fallbacks", orig_splice)
+
+        # Fallback docs at index 0, middle, adjacent, end, plus combining mark AFTER truncation cap.
+        mixed = [
+            f"start {_SPECIAL} fallback",
+            "",
+            "clean middle doc",
+            "cafe\u0301 combining fallback",
+            f"adjacent {_ADDED} fallback",
+            "another clean doc",
+            "The quick brown fox jumps over the lazy dog and then e\u0301",
+            "end hangul \u1100\u1161",
+        ]
+        for arrow_type in (pa.string(), pa.large_string()):
+            for truncate, cap, add_eos in ((False, 0, True), (True, 4, True), (True, 4, False), (True, 0, False)):
+                enc.reset_stats()
+                arr = pa.array(["ignored_head", *mixed, "ignored_tail"], type=arrow_type).slice(1, len(mixed))
+                tbl = enc.encode_arrow_batch(
+                    arr,
+                    truncate=truncate,
+                    cap=cap,
+                    add_eos=add_eos,
+                    eos_id=eos_id if add_eos else None,
+                    include_attention_mask=True,
+                )
+                expected = _reference_arrow_rows(
+                    synthetic_qwen2_tokenizer, mixed, truncate=truncate, cap=cap, add_eos=add_eos, eos_id=eos_id
+                )
+                assert tbl.column("input_ids").to_pylist() == expected
+                assert tbl.column("attention_mask").to_pylist() == [[1] * len(ids) for ids in expected]
+                # 5 fallback docs (0, 3, 4, 6 with tail combining mark, 7), including under truncation!
+                assert enc.fallback_docs == 5
+    finally:
+        enc.close()
+
+
+@pytest.mark.parametrize("pattern", [O200K_PATTERN, TEKKEN_PATTERN])
+@pytest.mark.parametrize("ignore_merges", [False, True])
+def test_arrow_batch_o200k_and_tekken_parity(pattern: str, ignore_merges: bool):
+    tokenizer = _make_qwen2_tokenizer(
+        use_nfc=False, pattern=pattern, ignore_merges=ignore_merges, with_added_tokens=True
+    )
+    tokenizer.add_tokens(["[INST]"])
+    enc = try_build(tokenizer)
+    assert isinstance(enc, Encoder)
+    eos_id = tokenizer.eos_token_id
+    texts = ["", *_ADVERSARIAL_FAST_TEXTS, "has [INST] fallback", f"has {_SPECIAL} fallback", "trailing clean"]
+    try:
+        for arrow_type in (pa.string(), pa.large_string()):
+            arr = pa.array(["head", *texts], type=arrow_type).slice(1, len(texts))
+            tbl = enc.encode_arrow_batch(
+                arr, truncate=True, cap=12, add_eos=True, eos_id=eos_id, include_attention_mask=False
+            )
+            assert tbl.column("input_ids").to_pylist() == _reference_arrow_rows(
+                tokenizer, texts, truncate=True, cap=12, add_eos=True, eos_id=eos_id
+            )
+    finally:
+        enc.close()
+
+
+def test_arrow_batch_rejects_nulls_bad_types_and_cpp_error(synthetic_qwen2_tokenizer, monkeypatch):
+    enc = try_build(synthetic_qwen2_tokenizer)
+    assert isinstance(enc, Encoder)
+    try:
+        with pytest.raises(ValueError, match="non-null"):
+            enc.encode_arrow_batch(
+                pa.array(["ok", None]), truncate=False, cap=0, add_eos=False, eos_id=None, include_attention_mask=False
+            )
+        with pytest.raises(TypeError, match="string or large_string"):
+            enc.encode_arrow_batch(
+                pa.array([1, 2]), truncate=False, cap=0, add_eos=False, eos_id=None, include_attention_mask=False
+            )
+
+        class _FailingLib:
+            def halo_bpe_encode_arrow_batch(self, *args):
+                return -1
+
+            def halo_bpe_destroy(self, handle):
+                enc._lib.halo_bpe_destroy(handle)
+
+        orig_lib = enc._lib
+        monkeypatch.setattr(enc, "_lib", _FailingLib())
+        with pytest.raises(RuntimeError, match="out of memory"):
+            enc.encode_arrow_batch(
+                pa.array(["hello"]), truncate=False, cap=0, add_eos=False, eos_id=None, include_attention_mask=False
+            )
+        monkeypatch.setattr(enc, "_lib", orig_lib)
+    finally:
+        enc.close()
+
+
+@pytest.mark.parametrize("arrow_type", [pa.string(), pa.large_string()], ids=["string", "large_string"])
+@pytest.mark.parametrize("include_attention_mask", [False, True], ids=["no-mask", "with-mask"])
+def test_arrow_batch_empty_fallback_row_dropped(
+    synthetic_qwen2_tokenizer, arrow_type, include_attention_mask, monkeypatch
+):
+    """Fallback rows truncated to empty (``cap=0``, no EOS) splice cleanly into an empty typed table."""
+    enc = try_build(synthetic_qwen2_tokenizer)
+    assert isinstance(enc, Encoder)
+    splice_calls: list[int] = []
+    orig_splice = enc._splice_fallbacks
+
+    def _rec_splice(*args, **kwargs):
+        splice_calls.append(len(args[4]))
+        return orig_splice(*args, **kwargs)
+
+    monkeypatch.setattr(enc, "_splice_fallbacks", _rec_splice)
+    try:
+        batches = [
+            [f"only {_SPECIAL} fallback", "cafe\u0301 adjacent fallback"],
+            ["native row", f"middle {_ADDED} fallback", "cafe\u0301 second fallback", "trailing native"],
+        ]
+        for texts in batches:
+            enc.reset_stats()
+            splice_calls.clear()
+            tbl = enc.encode_arrow_batch(
+                pa.array(texts, type=arrow_type),
+                truncate=True,
+                cap=0,
+                add_eos=False,
+                eos_id=None,
+                include_attention_mask=include_attention_mask,
+            )
+            assert tbl.num_rows == 0
+            assert tbl.schema.field("input_ids").type == pa.list_(pa.field("item", pa.int32()))
+            expected_cols = ["input_ids", "attention_mask"] if include_attention_mask else ["input_ids"]
+            assert tbl.column_names == expected_cols
+            assert enc.fallback_docs == 2
+            assert splice_calls == [2]
+    finally:
+        enc.close()
 
 
 if __name__ == "__main__":
