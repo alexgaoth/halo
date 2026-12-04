@@ -68,7 +68,13 @@ def _stub_main(monkeypatch, tmp_path, output: str, preprocess, overwrite: bool =
         allow_cross_document_linear_attention=False,
     )
     config = types.SimpleNamespace(
-        pack_sequences=False, is_vlm=False, model_name_or_path="model", max_length=8, num_shards=1
+        pack_sequences=False,
+        is_vlm=False,
+        mode="chat",
+        tokenizer_backend="hf",
+        model_name_or_path="model",
+        max_length=8,
+        num_shards=1,
     )
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "datasets_cache"))
     monkeypatch.setattr(prepare_dataset_tool, "PartialState", lambda: types.SimpleNamespace(num_processes=1))
