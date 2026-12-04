@@ -281,8 +281,10 @@ starts the `g++` build into `$XDG_CACHE_HOME` or `$TMPDIR` while the tokenizer a
 backend. When a batch carries a non-null Arrow `string` or `large_string` column, the encoder reads its UTF-8 and
 offset buffers directly, applies truncation and EOS append in C++ into Python-owned buffers, splices any per-document
 fallback rows, and returns a PyArrow table without materializing Python lists; plain mappings and null-bearing batches
-stay on the Python path. Documents with added tokens, or non-NFC-inert codepoints when an `NFC` normalizer is active,
-fall back per document to HF, and a missing or failing `g++` build warns once and keeps the HF path.
+stay on the Python path. Documents with non-NFC-inert codepoints (and no raw added tokens) under an `NFC` normalizer
+are normalized with the backend's Rust normalizer and re-encoded natively with the inertness check off; documents that
+contain an added token before or after normalization, or invalid UTF-8, fall back per document to HF. A missing or
+failing `g++` build warns once and keeps the HF path.
 
 When `multiprocess` uses the `fork` start method, multi-worker maps hand workers the callable through fork memory with
 no pickle payload (`_PickledOnceCallable`, `halo/data/pipeline/coordinated_map.py`). Under `spawn` or `forkserver`, the

@@ -1,5 +1,5 @@
 """Native C++ byte-level BPE encoder for allowlisted HuggingFace fast tokenizers, compiled lazily
-into a content-hashed cache with per-document fallback to HF for added tokens and non-NFC-inert text."""
+into a content-hashed cache with per-document NFC re-encoding and HF fallback for added tokens."""
 
 from __future__ import annotations
 
@@ -55,6 +55,7 @@ _COMPILE_FLAGS: tuple[str, ...] = ("-O3", "-std=c++17", "-shared", "-fPIC")
 _MAX_SPECIAL_PROBES = 8
 _INT32_MAX = 0x7FFFFFFF
 _UINT32_MAX = 0xFFFFFFFF
+_FALLBACK_NFC = 2
 _PROBE_TEXTS: tuple[str, ...] = (
     "",
     "The quick brown fox jumps over the lazy dog. 12345",
@@ -164,6 +165,7 @@ def _configure_lib_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_uint8),
         ctypes.POINTER(ctypes.c_uint64),
         ctypes.c_uint32,
+        ctypes.c_uint8,
         ctypes.POINTER(ctypes.POINTER(ctypes.c_int32)),
         ctypes.POINTER(ctypes.c_uint64),
         ctypes.POINTER(ctypes.c_uint64),
@@ -179,6 +181,7 @@ def _configure_lib_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_uint8,
         ctypes.c_uint32,
         ctypes.c_uint8,
+        ctypes.c_uint8,
         ctypes.c_uint64,
         ctypes.c_uint8,
         ctypes.c_int32,
@@ -188,6 +191,7 @@ def _configure_lib_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_uint32),
         ctypes.POINTER(ctypes.c_uint32),
         ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint8),
         ctypes.POINTER(ctypes.c_uint32),
     ]
     lib.halo_bpe_encode_arrow_batch.restype = ctypes.c_int
@@ -612,69 +616,21 @@ class Encoder:
         if self._handle is None:
             raise RuntimeError("Encoder has been closed.")
 
-        encoded_docs = [t.encode("utf-8", "surrogatepass") for t in texts]
-        doc_offsets = array.array("Q", [0]) * (n_docs + 1)
-        pos = 0
-        for i, raw in enumerate(encoded_docs):
-            pos += len(raw)
-            doc_offsets[i + 1] = pos
-        joined = b"".join(encoded_docs)
-
-        token_offsets = array.array("Q", [0]) * (n_docs + 1)
-        fallback_flags = bytearray(n_docs)
-        out_ids_ptr = ctypes.POINTER(ctypes.c_int32)()
-        out_total_ids = ctypes.c_uint64(0)
-        out_num_fallbacks = ctypes.c_uint32(0)
-
-        c_data = ctypes.cast(ctypes.c_char_p(joined), ctypes.POINTER(ctypes.c_uint8)) if joined else None
-        c_doc_offsets = (ctypes.c_uint64 * (n_docs + 1)).from_buffer(doc_offsets)
-        c_tok_offsets = (ctypes.c_uint64 * (n_docs + 1)).from_buffer(token_offsets)
-        c_fb_flags = (ctypes.c_uint8 * n_docs).from_buffer(fallback_flags)
-
-        rc = self._lib.halo_bpe_encode_batch(
-            self._handle,
-            c_data,
-            c_doc_offsets,
-            n_docs,
-            ctypes.byref(out_ids_ptr),
-            ctypes.byref(out_total_ids),
-            c_tok_offsets,
-            c_fb_flags,
-            ctypes.byref(out_num_fallbacks),
-        )
-        if rc != 0:
-            raise RuntimeError(
-                f"halo_bpe_encode_batch failed with code {rc} "
-                "(native BPE encoder out of memory or invalid batch arguments)."
-            )
-
-        total_ids = out_total_ids.value
-        n_fallbacks = out_num_fallbacks.value
+        ids_arr, token_offsets, fallback_flags, n_fallbacks = self._encode_native_batch(texts, check_nfc=True)
         self.total_docs += n_docs
-        self.fallback_docs += n_fallbacks
 
-        if total_ids > 0:
-            ptr_addr = ctypes.cast(out_ids_ptr, ctypes.c_void_p).value
-            if ptr_addr is None:
-                raise RuntimeError("halo_bpe_encode_batch returned null output buffer with non-zero tokens.")
-            raw_mv = memoryview((ctypes.c_uint8 * (total_ids * 4)).from_address(ptr_addr))
-            byte_mv = raw_mv.cast("B")
-            mv = byte_mv.cast("i")
-            try:
-                result = [mv[token_offsets[i] : token_offsets[i + 1]].tolist() for i in range(n_docs)]
-            finally:
-                mv.release()
-                byte_mv.release()
-                raw_mv.release()
+        if len(ids_arr) > 0:
+            result = [ids_arr[token_offsets[i] : token_offsets[i + 1]].tolist() for i in range(n_docs)]
         else:
             result = [[] for _ in range(n_docs)]
 
         if n_fallbacks > 0:
             fb_indices = [i for i, flag in enumerate(fallback_flags) if flag]
             fb_texts = [texts[i] for i in fb_indices]
-            fb_encodings = self._backend.encode_batch_fast(fb_texts, add_special_tokens=False)
-            for idx, enc in zip(fb_indices, fb_encodings, strict=True):
-                result[idx] = enc.ids
+            fb_reasons = [fallback_flags[i] for i in fb_indices]
+            resolved = self._resolve_fallback_docs(fb_texts, fb_reasons)
+            for idx, ids in zip(fb_indices, resolved, strict=True):
+                result[idx] = ids.tolist()
 
         return result
 
@@ -730,6 +686,7 @@ class Encoder:
         out_offsets = np.empty(n_docs + 1, dtype=np.int64)
         fb_orig_indices = np.empty(n_docs, dtype=np.uint32)
         fb_out_slots = np.empty(n_docs, dtype=np.uint32)
+        fb_reasons = np.empty(n_docs, dtype=np.uint8)
         out_kept = ctypes.c_uint32(0)
         out_num_fallbacks = ctypes.c_uint32(0)
 
@@ -747,6 +704,7 @@ class Encoder:
             c_doc_offsets,
             offset_width,
             n_docs,
+            1,
             int(truncate),
             cap if truncate else 0,
             int(add_eos),
@@ -757,6 +715,7 @@ class Encoder:
             ctypes.byref(out_kept),
             fb_orig_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
             fb_out_slots.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            fb_reasons.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
             ctypes.byref(out_num_fallbacks),
         )
         if rc != 0:
@@ -768,7 +727,6 @@ class Encoder:
         kept = out_kept.value
         n_fallbacks = out_num_fallbacks.value
         self.total_docs += n_docs
-        self.fallback_docs += n_fallbacks
 
         if n_fallbacks == 0:
             total_tokens = int(out_offsets[kept])
@@ -788,6 +746,7 @@ class Encoder:
             kept,
             fb_orig_indices[:n_fallbacks],
             fb_out_slots[:n_fallbacks],
+            fb_reasons[:n_fallbacks],
             truncate=truncate,
             cap=cap,
             add_eos=add_eos,
@@ -813,6 +772,88 @@ class Encoder:
     def __del__(self) -> None:
         self.close()
 
+    def _encode_native_batch(
+        self, texts: list[str], *, check_nfc: bool
+    ) -> tuple[np.ndarray, array.array, bytearray, int]:
+        n_docs = len(texts)
+        encoded_docs = [t.encode("utf-8", "surrogatepass") for t in texts]
+        doc_offsets = array.array("Q", [0]) * (n_docs + 1)
+        pos = 0
+        for i, raw in enumerate(encoded_docs):
+            pos += len(raw)
+            doc_offsets[i + 1] = pos
+        joined = b"".join(encoded_docs)
+
+        token_offsets = array.array("Q", [0]) * (n_docs + 1)
+        fallback_flags = bytearray(n_docs)
+        out_ids_ptr = ctypes.POINTER(ctypes.c_int32)()
+        out_total_ids = ctypes.c_uint64(0)
+        out_num_fallbacks = ctypes.c_uint32(0)
+
+        c_data = ctypes.cast(ctypes.c_char_p(joined), ctypes.POINTER(ctypes.c_uint8)) if joined else None
+        c_doc_offsets = (ctypes.c_uint64 * (n_docs + 1)).from_buffer(doc_offsets)
+        c_tok_offsets = (ctypes.c_uint64 * (n_docs + 1)).from_buffer(token_offsets)
+        c_fb_flags = (ctypes.c_uint8 * n_docs).from_buffer(fallback_flags)
+
+        rc = self._lib.halo_bpe_encode_batch(
+            self._handle,
+            c_data,
+            c_doc_offsets,
+            n_docs,
+            int(check_nfc),
+            ctypes.byref(out_ids_ptr),
+            ctypes.byref(out_total_ids),
+            c_tok_offsets,
+            c_fb_flags,
+            ctypes.byref(out_num_fallbacks),
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"halo_bpe_encode_batch failed with code {rc} "
+                "(native BPE encoder out of memory or invalid batch arguments)."
+            )
+
+        total_ids = out_total_ids.value
+        if total_ids > 0:
+            ptr_addr = ctypes.cast(out_ids_ptr, ctypes.c_void_p).value
+            if ptr_addr is None:
+                raise RuntimeError("halo_bpe_encode_batch returned null output buffer with non-zero tokens.")
+            raw_mv = memoryview((ctypes.c_uint8 * (total_ids * 4)).from_address(ptr_addr))
+            try:
+                ids_arr = np.frombuffer(raw_mv, dtype=np.int32).copy()
+            finally:
+                raw_mv.release()
+        else:
+            ids_arr = np.empty(0, dtype=np.int32)
+        return ids_arr, token_offsets, fallback_flags, out_num_fallbacks.value
+
+    def _resolve_fallback_docs(self, fb_texts: list[str], fb_reasons: list[int] | np.ndarray) -> list[np.ndarray]:
+        """Re-encode NFC-only fallbacks natively after Rust normalization, sending remaining docs to HF."""
+        nfc_positions = [k for k, reason in enumerate(fb_reasons) if reason == _FALLBACK_NFC]
+        hf_positions = [k for k, reason in enumerate(fb_reasons) if reason != _FALLBACK_NFC]
+
+        empty = np.empty(0, dtype=np.int32)
+        resolved: list[np.ndarray] = [empty] * len(fb_texts)
+        if nfc_positions:
+            normalize_str = self._backend.normalizer.normalize_str
+            norm_texts = [normalize_str(fb_texts[k]) for k in nfc_positions]
+            norm_ids, norm_offsets, norm_fb_flags, _ = self._encode_native_batch(norm_texts, check_nfc=False)
+            for j, k in enumerate(nfc_positions):
+                if norm_fb_flags[j]:
+                    # Route the original raw text to HF so normalized/non-normalized added-token rules hold.
+                    hf_positions.append(k)
+                else:
+                    resolved[k] = norm_ids[norm_offsets[j] : norm_offsets[j + 1]]
+
+        if hf_positions:
+            hf_texts = [fb_texts[k] for k in hf_positions]
+            hf_encodings = self._backend.encode_batch_fast(hf_texts, add_special_tokens=False)
+            self.fallback_docs += len(hf_positions)
+            for k, enc in zip(hf_positions, hf_encodings, strict=True):
+                resolved[k] = np.asarray(enc.ids, dtype=np.int32)
+
+        return resolved
+
     def _splice_fallbacks(
         self,
         arr: pa.Array,
@@ -821,6 +862,7 @@ class Encoder:
         kept: int,
         fb_orig_indices: np.ndarray,
         fb_out_slots: np.ndarray,
+        fb_reasons: np.ndarray,
         *,
         truncate: bool,
         cap: int,
@@ -828,22 +870,25 @@ class Encoder:
         eos_id: int | None,
     ) -> tuple[np.ndarray, np.ndarray]:
         fb_texts = [arr[int(idx)].as_py() for idx in fb_orig_indices]
-        fb_encodings = self._backend.encode_batch_fast(fb_texts, add_special_tokens=False)
+        resolved = self._resolve_fallback_docs(fb_texts, fb_reasons)
 
         lengths = np.diff(native_offsets[: kept + 1])
         segments: list[np.ndarray] = []
+        eos_segment = np.array([eos_id], dtype=np.int32) if add_eos else None
         src_slot = 0
-        for fb_slot_val, enc in zip(fb_out_slots, fb_encodings, strict=True):
+        for fb_slot_val, ids in zip(fb_out_slots, resolved, strict=True):
             fb_slot = int(fb_slot_val)
             span_start, span_end = int(native_offsets[src_slot]), int(native_offsets[fb_slot])
             if span_end > span_start:
                 segments.append(native_ids[span_start:span_end])
-            ids = enc.ids[:cap] if truncate else enc.ids
-            if add_eos:
-                ids.append(eos_id)
-            lengths[fb_slot] = len(ids)
-            if ids:
-                segments.append(np.asarray(ids, dtype=np.int32))
+            doc_ids = ids[:cap] if truncate else ids
+            doc_len = len(doc_ids)
+            if doc_len > 0:
+                segments.append(doc_ids)
+            if eos_segment is not None:
+                segments.append(eos_segment)
+                doc_len += 1
+            lengths[fb_slot] = doc_len
             src_slot = fb_slot + 1
 
         tail_start, tail_end = int(native_offsets[src_slot]), int(native_offsets[kept])

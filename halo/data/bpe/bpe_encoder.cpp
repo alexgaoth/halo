@@ -18,6 +18,11 @@ enum ScanStatus : uint8_t {
     SCAN_FALLBACK = 2u,
 };
 
+enum FallbackReason : uint8_t {
+    FALLBACK_HF = 1u,
+    FALLBACK_NFC = 2u,
+};
+
 constexpr uint32_t kCacheBits = 18;
 constexpr uint32_t kCacheSize = 1u << kCacheBits;
 constexpr uint32_t kCacheMask = kCacheSize - 1u;
@@ -1144,38 +1149,39 @@ struct BpeEncoder {
     }
 
     template <uint32_t Mode>
-    __attribute__((noinline)) bool encode_doc_impl(
-        const uint8_t* data, uint32_t len, bool truncate, OutSink& sink
+    __attribute__((noinline)) uint8_t encode_doc_impl(
+        const uint8_t* data, uint32_t len, bool check_nfc, bool truncate, OutSink& sink
     ) {
-        if (len == 0u) return true;
-        if (contains_added_token(data, len)) return false;
+        if (len == 0u) return 0u;
+        if (contains_added_token(data, len)) return FALLBACK_HF;
 
+        uint8_t scan_reason = check_nfc ? FALLBACK_NFC : FALLBACK_HF;
         size_t doc_start = sink.current_len();
         uint32_t pos = 0;
         while (pos < len) {
             if (__builtin_expect(truncate && sink.len >= sink.doc_limit, 0)) {
-                if (!validate_remaining_tail(data, pos, len, has_nfc)) {
+                if (!validate_remaining_tail(data, pos, len, check_nfc)) {
                     sink.rewind(doc_start);
-                    return false;
+                    return scan_reason;
                 }
-                return true;
+                return 0u;
             }
             uint32_t piece_end = 0;
-            if (!scan_next_piece<Mode>(data, pos, len, piece_end, has_nfc)) {
+            if (!scan_next_piece<Mode>(data, pos, len, piece_end, check_nfc)) {
                 sink.rewind(doc_start);
-                return false;
+                return scan_reason;
             }
             encode_piece(data + pos, piece_end - pos, sink);
             if (__builtin_expect(oom, 0)) {
                 sink.rewind(doc_start);
-                return false;
+                return FALLBACK_HF;
             }
             pos = piece_end;
         }
-        return true;
+        return 0u;
     }
 
-    using EncodeDocFn = bool (BpeEncoder::*)(const uint8_t*, uint32_t, bool, OutSink&);
+    using EncodeDocFn = uint8_t (BpeEncoder::*)(const uint8_t*, uint32_t, bool, bool, OutSink&);
 
     EncodeDocFn resolve_doc_encoder() const {
         if (scanner_mode == SCANNER_QWEN2) return &BpeEncoder::encode_doc_impl<SCANNER_QWEN2>;
@@ -1188,12 +1194,14 @@ struct BpeEncoder {
         const uint8_t* data,
         const uint64_t* doc_offsets,
         uint32_t num_docs,
+        bool check_nfc,
         uint64_t* out_token_offsets,
         uint8_t* out_fallback_flags,
         uint32_t& n_fallbacks
     ) {
         EncodeDocFn doc_fn = resolve_doc_encoder();
         if (!doc_fn) return -1;
+        bool nfc = has_nfc && check_nfc;
         OutSink sink{};
         sink.grow = &out_ids;
 
@@ -1202,19 +1210,18 @@ struct BpeEncoder {
             uint64_t start = doc_offsets[i];
             uint64_t end = doc_offsets[i + 1u];
             uint64_t dlen = end - start;
+            uint8_t reason = 0u;
             if (dlen > 0x7FFFFFFFull) {
-                out_fallback_flags[i] = 1u;
-                ++n_fallbacks;
-            } else if (dlen == 0u || (this->*doc_fn)(data + start, (uint32_t)dlen, false, sink)) {
-                out_fallback_flags[i] = 0u;
-            } else {
+                reason = FALLBACK_HF;
+            } else if (dlen > 0u) {
+                reason = (this->*doc_fn)(data + start, (uint32_t)dlen, nfc, false, sink);
                 if (oom) {
                     out_ids.clear();
                     return -1;
                 }
-                out_fallback_flags[i] = 1u;
-                ++n_fallbacks;
             }
+            out_fallback_flags[i] = reason;
+            if (reason != 0u) ++n_fallbacks;
             out_token_offsets[i + 1u] = (uint64_t)out_ids.len;
         }
         return 0;
@@ -1225,6 +1232,7 @@ struct BpeEncoder {
         const void* doc_offsets,
         uint8_t offset_width,
         uint32_t num_docs,
+        bool check_nfc,
         bool truncate,
         uint64_t cap,
         bool add_eos,
@@ -1235,10 +1243,12 @@ struct BpeEncoder {
         uint32_t& out_num_kept_docs,
         uint32_t* out_fallback_orig_indices,
         uint32_t* out_fallback_out_slots,
+        uint8_t* out_fallback_reasons,
         uint32_t& out_num_fallbacks
     ) {
         EncodeDocFn doc_fn = resolve_doc_encoder();
         if (!doc_fn) return -1;
+        bool nfc = has_nfc && check_nfc;
         OutSink sink{};
         sink.data = out_ids_buf;
         sink.cap = (size_t)out_ids_cap;
@@ -1265,12 +1275,11 @@ struct BpeEncoder {
                 sink.doc_limit = SIZE_MAX;
             }
 
-            bool ok = false;
-            if (dlen <= 0x7FFFFFFFull) {
-                ok = (this->*doc_fn)(data + start, (uint32_t)dlen, truncate, sink);
-            }
+            uint8_t reason = (dlen <= 0x7FFFFFFFull)
+                ? (this->*doc_fn)(data + start, (uint32_t)dlen, nfc, truncate, sink)
+                : FALLBACK_HF;
 
-            if (ok) {
+            if (reason == 0u) {
                 if (add_eos) {
                     sink.doc_limit = SIZE_MAX;
                     if (!sink.push_back(eos_id)) return -1;
@@ -1284,6 +1293,7 @@ struct BpeEncoder {
                 sink.len = doc_start;
                 out_fallback_orig_indices[n_fallbacks] = i;
                 out_fallback_out_slots[n_fallbacks] = kept;
+                out_fallback_reasons[n_fallbacks] = reason;
                 ++n_fallbacks;
                 out_token_offsets[kept + 1u] = (int64_t)doc_start;
                 ++kept;
@@ -1387,6 +1397,7 @@ int halo_bpe_encode_batch(
     const uint8_t* data,
     const uint64_t* doc_offsets,
     uint32_t num_docs,
+    uint8_t check_nfc,
     const int32_t** out_ids_ptr,
     uint64_t* out_total_ids,
     uint64_t* out_token_offsets,
@@ -1403,7 +1414,7 @@ int halo_bpe_encode_batch(
 
     uint32_t n_fallbacks = 0;
     int rc = enc->encode_batch_impl(
-        data, doc_offsets, num_docs, out_token_offsets, out_fallback_flags, n_fallbacks
+        data, doc_offsets, num_docs, check_nfc != 0u, out_token_offsets, out_fallback_flags, n_fallbacks
     );
     if (rc != 0) return rc;
 
@@ -1419,6 +1430,7 @@ int halo_bpe_encode_arrow_batch(
     const void* doc_offsets,
     uint8_t offset_width,
     uint32_t num_docs,
+    uint8_t check_nfc,
     uint8_t truncate,
     uint64_t cap,
     uint8_t add_eos,
@@ -1429,11 +1441,12 @@ int halo_bpe_encode_arrow_batch(
     uint32_t* out_num_kept_docs,
     uint32_t* out_fallback_orig_indices,
     uint32_t* out_fallback_out_slots,
+    uint8_t* out_fallback_reasons,
     uint32_t* out_num_fallbacks
 ) {
     if (!handle || (num_docs > 0u && !doc_offsets) || (out_ids_cap > 0u && !out_ids) ||
         !out_token_offsets || !out_num_kept_docs ||
-        (num_docs > 0u && (!out_fallback_orig_indices || !out_fallback_out_slots)) ||
+        (num_docs > 0u && (!out_fallback_orig_indices || !out_fallback_out_slots || !out_fallback_reasons)) ||
         !out_num_fallbacks) {
         return -1;
     }
@@ -1449,6 +1462,7 @@ int halo_bpe_encode_arrow_batch(
         doc_offsets,
         offset_width,
         num_docs,
+        check_nfc != 0u,
         truncate != 0u,
         cap,
         add_eos != 0u,
@@ -1459,6 +1473,7 @@ int halo_bpe_encode_arrow_batch(
         kept,
         out_fallback_orig_indices,
         out_fallback_out_slots,
+        out_fallback_reasons,
         n_fallbacks
     );
     if (rc != 0) return rc;

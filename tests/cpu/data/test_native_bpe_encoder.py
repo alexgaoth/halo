@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pyarrow as pa
 import pytest
-from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
+from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 from halo.data.bpe import encoder as bpe_encoder
@@ -231,8 +231,8 @@ def test_fallback_triggers_preserve_order_and_parity(synthetic_qwen2_tokenizer):
     expected = _hf_ids(synthetic_qwen2_tokenizer, mixed)
     assert actual == expected
     assert enc.total_docs == len(mixed)
-    # Docs 1 (combining), 2 (special), 4 (added), 5 (U+212B non-NFC), 6 (Hangul Jamo) must fall back.
-    assert enc.fallback_docs == 5
+    # Docs 1, 5, 6 are NFC-only and re-encoded natively; only docs 2 (special) and 4 (added) go to HF.
+    assert enc.fallback_docs == 2
     enc.close()
 
 
@@ -399,7 +399,8 @@ def test_qwen25_cached_tokenizer_parity_and_fallbacks(cached_qwen25_tokenizer):
         "hangul \u1100\u1161",
     ]
     assert enc.encode_batch(fallback_docs) == _hf_ids(cached_qwen25_tokenizer, fallback_docs)
-    assert enc.fallback_docs == len(fallback_docs)
+    # Only the special-token doc goes to HF; the three NFC-only docs re-encode natively.
+    assert enc.fallback_docs == 1
     enc.close()
 
 
@@ -765,8 +766,8 @@ def test_arrow_batch_fallback_splicing_positions_and_tail_validation(synthetic_q
                 )
                 assert tbl.column("input_ids").to_pylist() == expected
                 assert tbl.column("attention_mask").to_pylist() == [[1] * len(ids) for ids in expected]
-                # 5 fallback docs (0, 3, 4, 6 with tail combining mark, 7), including under truncation!
-                assert enc.fallback_docs == 5
+                # Only docs 0 (special) and 4 (added) go to HF; docs 3, 6 (tail combining mark), 7 re-encode natively.
+                assert enc.fallback_docs == 2
     finally:
         enc.close()
 
@@ -862,8 +863,118 @@ def test_arrow_batch_empty_fallback_row_dropped(
             assert tbl.schema.field("input_ids").type == pa.list_(pa.field("item", pa.int32()))
             expected_cols = ["input_ids", "attention_mask"] if include_attention_mask else ["input_ids"]
             assert tbl.column_names == expected_cols
-            assert enc.fallback_docs == 2
+            # One added/special doc goes to HF and one NFC-only doc re-encodes natively; both splice.
+            assert enc.fallback_docs == 1
             assert splice_calls == [2]
+    finally:
+        enc.close()
+
+
+_NFC_CORPUS = [
+    "decomposed accents cafe\u0301 re\u0301sume\u0301 nai\u0308ve",
+    "reordered combining marks q\u0307\u0323 and a\u0301\u0323 and o\u0302\u0323",
+    "hangul jamo lvt \u1100\u1161\u11a8 and lv \u1100\u1161 and precomposed lv plus t \uac00\u11a8",
+    "cjk compatibility ideographs \uf900 and \ufa10",
+    "nfc byte expansion \u0344 and \ufb1f",
+]
+
+
+@pytest.fixture(scope="module", params=["qwen3-synthetic", "qwen3-cached", "o200k-synthetic", "gpt-oss-cached"])
+def nfc_parity_tokenizer(request) -> tuple[str, PreTrainedTokenizerFast]:
+    kind = request.param
+    if kind == "qwen3-synthetic":
+        return kind, _make_qwen2_tokenizer(use_nfc=True, pattern=QWEN2_PATTERN)
+    if kind == "o200k-synthetic":
+        return kind, _make_qwen2_tokenizer(use_nfc=False, pattern=O200K_PATTERN)
+    repo = "Qwen/Qwen3-4B-Instruct-2507" if kind == "qwen3-cached" else "openai/gpt-oss-20b"
+    try:
+        return kind, AutoTokenizer.from_pretrained(repo, local_files_only=True)
+    except Exception as exc:
+        pytest.skip(f"{repo} not present in local HF cache: {exc}")
+
+
+def _assert_batch_and_arrow_parity(
+    tokenizer: PreTrainedTokenizerFast, enc: Encoder, texts: list[str], *, expected_hf_fallbacks: int
+) -> None:
+    eos_id = tokenizer.eos_token_id
+    enc.reset_stats()
+    assert enc.encode_batch(texts) == _hf_ids(tokenizer, texts)
+    assert enc.fallback_docs == expected_hf_fallbacks
+
+    for arrow_type in (pa.string(), pa.large_string()):
+        arr = pa.array(["ignored_head", *texts, "ignored_tail"], type=arrow_type).slice(1, len(texts))
+        for truncate, cap, add_eos in ((False, 0, False), (False, 0, True), (True, 6, False), (True, 6, True)):
+            use_eos = add_eos and eos_id is not None
+            enc.reset_stats()
+            tbl = enc.encode_arrow_batch(
+                arr,
+                truncate=truncate,
+                cap=cap,
+                add_eos=use_eos,
+                eos_id=eos_id if use_eos else None,
+                include_attention_mask=True,
+            )
+            expected = _reference_arrow_rows(
+                tokenizer, texts, truncate=truncate, cap=cap, add_eos=use_eos, eos_id=eos_id
+            )
+            assert tbl.column("input_ids").to_pylist() == expected
+            assert tbl.column("attention_mask").to_pylist() == [[1] * len(ids) for ids in expected]
+            assert tbl.schema.field("input_ids").type == pa.list_(pa.field("item", pa.int32()))
+            assert enc.fallback_docs == expected_hf_fallbacks
+
+
+def test_nfc_native_reencode_and_arrow_splice_parity(nfc_parity_tokenizer):
+    """NFC-only docs re-encode natively with 0 HF fallbacks across Qwen3 and o200k, including Arrow splice edges."""
+    _, tok = nfc_parity_tokenizer
+    enc = try_build(tok)
+    assert isinstance(enc, Encoder)
+    try:
+        _assert_batch_and_arrow_parity(tok, enc, _NFC_CORPUS, expected_hf_fallbacks=0)
+        nfc_edges = [_NFC_CORPUS[0], "clean", _NFC_CORPUS[2], "", "clean tail", _NFC_CORPUS[3]]
+        _assert_batch_and_arrow_parity(tok, enc, nfc_edges, expected_hf_fallbacks=0)
+        special = _SPECIAL if _SPECIAL in tok.get_vocab() else tok.eos_token
+        mixed = [_NFC_CORPUS[0], "clean", f"hf {special} added", _NFC_CORPUS[3], _NFC_CORPUS[1]]
+        _assert_batch_and_arrow_parity(tok, enc, mixed, expected_hf_fallbacks=1)
+    finally:
+        enc.close()
+
+
+def test_nfc_and_non_nfc_added_tokens_route_to_hf(nfc_parity_tokenizer):
+    """Raw non-NFC and post-NFC added tokens route to HF with original raw text across Qwen3 and o200k."""
+    kind, base_tok = nfc_parity_tokenizer
+    tok = copy.deepcopy(base_tok)
+    raw_non_nfc, norm_only, norm_hangul, unnorm_nfc = (
+        "<raw_e\u0301>",
+        "<norm_\u00e9>",
+        "<hangul_\uac01>",
+        "<unnorm_\u00e9>",
+    )
+    tok.add_tokens(
+        [
+            AddedToken(raw_non_nfc, normalized=False),
+            AddedToken(norm_only, normalized=True),
+            AddedToken(norm_hangul, normalized=True),
+            AddedToken(unnorm_nfc, normalized=False),
+        ]
+    )
+    enc = try_build(tok)
+    assert isinstance(enc, Encoder)
+    try:
+        raw_docs = ["clean cafe\u0301 native", f"alpha {raw_non_nfc} beta"]
+        _assert_batch_and_arrow_parity(tok, enc, raw_docs, expected_hf_fallbacks=1)
+        assert tok.convert_tokens_to_ids(raw_non_nfc) in enc.encode_batch(raw_docs)[1]
+
+        if kind.startswith("qwen3"):
+            post_nfc = ["alpha <norm_e\u0301> beta", "gamma <hangul_\u1100\u1161\u11a8> delta"]
+            _assert_batch_and_arrow_parity(tok, enc, post_nfc, expected_hf_fallbacks=2)
+            out = enc.encode_batch(post_nfc)
+            assert tok.convert_tokens_to_ids(norm_only) in out[0]
+            assert tok.convert_tokens_to_ids(norm_hangul) in out[1]
+
+            # normalized=False NFC added token created only after NFC must send original raw text to HF.
+            unnorm_post = ["alpha <unnorm_e\u0301> beta"]
+            _assert_batch_and_arrow_parity(tok, enc, unnorm_post, expected_hf_fallbacks=1)
+            assert tok.convert_tokens_to_ids(unnorm_nfc) not in enc.encode_batch(unnorm_post)[0]
     finally:
         enc.close()
 
