@@ -5,15 +5,18 @@ what the sharded loader hands ``N`` DP ranks, every row exactly once."""
 
 import contextlib
 import json
+import multiprocessing
 import os
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 import types
 
 import pytest
 from datasets import Dataset, DatasetDict
+from datasets.table import MemoryMappedTable
 
 from halo.data.preprocessed import prepare_dataset_tool
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -384,7 +387,10 @@ def test_warm_native_bpe_build_gate(tmp_path, monkeypatch, mode, is_vlm, tokeniz
     monkeypatch.setattr(prepare_dataset_tool, "warm_native_bpe_build", _fake_warm)
     monkeypatch.setattr(prepare_dataset_tool, "load_tokenizer", lambda c: events.append("load_tokenizer") or object())
     monkeypatch.setattr(prepare_dataset_tool, "load_vlm_processor", lambda c: events.append("load_vlm") or object())
-    monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", lambda a: events.append("load_dataset") or ds)
+    monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", lambda a: ds)
+    monkeypatch.setattr(
+        prepare_dataset_tool, "resolve_cached_encoder_key", lambda tok: events.append("resolve_encoder")
+    )
     monkeypatch.setattr(prepare_dataset_tool, "bake", lambda *a, **k: events.append("bake"))
     monkeypatch.setattr(prepare_dataset_tool, "publish_local_output", lambda s, d: None)
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
@@ -396,9 +402,96 @@ def test_warm_native_bpe_build_gate(tmp_path, monkeypatch, mode, is_vlm, tokeniz
     prepare_dataset_tool.run_dataset_preparation(args, config)
 
     if should_warm:
-        assert events == ["warm_enter", "load_tokenizer", "load_dataset", "bake", "warm_exit"]
+        assert events == ["warm_enter", "load_tokenizer", "resolve_encoder", "bake", "warm_exit"]
     else:
-        assert "warm_enter" not in events and "warm_exit" not in events and "bake" in events
+        assert "warm_enter" not in events and "warm_exit" not in events and "resolve_encoder" not in events
+        assert "bake" in events
+
+
+def test_input_dataset_loads_concurrently_and_preserves_mmap_across_fork(tmp_path, monkeypatch):
+    """Child dataset load overlaps parent tokenizer load and returns a memory-mapped ``DatasetDict`` unchanged."""
+    raw = tmp_path / "raw"
+    Dataset.from_dict({"text": ["alpha", "beta"]}).save_to_disk(raw)
+    args = prepare_dataset_tool.PrepareDatasetArguments(input=str(raw), output=str(tmp_path / "out"))
+    expected = prepare_dataset_tool.load_input_dataset(args)["train"]
+
+    ctx = multiprocessing.get_context("fork")
+    child_started, parent_started, child_saw_parent = ctx.Event(), ctx.Event(), ctx.Event()
+    parent_saw_child, captured = {"ok": False}, {}
+    real_load = prepare_dataset_tool.load_input_dataset
+
+    def _load_dataset(a):
+        child_started.set()
+        if parent_started.wait(timeout=5.0):
+            child_saw_parent.set()
+        return real_load(a)
+
+    def _load_tokenizer(c):
+        parent_started.set()
+        parent_saw_child["ok"] = child_started.wait(timeout=5.0)
+        return object()
+
+    monkeypatch.setattr(prepare_dataset_tool, "PartialState", lambda: types.SimpleNamespace(num_processes=1))
+    monkeypatch.setattr(prepare_dataset_tool, "warm_native_bpe_build", contextlib.nullcontext)
+    monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", _load_dataset)
+    monkeypatch.setattr(prepare_dataset_tool, "load_tokenizer", _load_tokenizer)
+    monkeypatch.setattr(prepare_dataset_tool, "resolve_cached_encoder_key", lambda tok: None)
+    monkeypatch.setattr(prepare_dataset_tool, "bake", lambda ds, *a, **k: captured.setdefault("ds", ds))
+    monkeypatch.setattr(prepare_dataset_tool, "publish_local_output", lambda s, d: None)
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+
+    prepare_dataset_tool.run_dataset_preparation(args, PreprocessingConfig(model_name_or_path="dummy", mode="text"))
+    got = captured["ds"]["train"]
+    assert child_saw_parent.is_set() and parent_saw_child["ok"]
+    assert isinstance(got._data, MemoryMappedTable)
+    assert got.cache_files == expected.cache_files and got._fingerprint == expected._fingerprint
+
+
+def test_forked_load_propagates_child_error_and_reaps_child_on_parent_error(tmp_path, monkeypatch):
+    """Child load errors reach the caller, and a failing tokenizer load reaps the forked child before unwinding."""
+    monkeypatch.setattr(prepare_dataset_tool, "PartialState", lambda: types.SimpleNamespace(num_processes=1))
+    monkeypatch.setattr(prepare_dataset_tool, "warm_native_bpe_build", contextlib.nullcontext)
+    monkeypatch.setattr(prepare_dataset_tool, "resolve_cached_encoder_key", lambda tok: None)
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    args = prepare_dataset_tool.PrepareDatasetArguments(input=str(tmp_path / "raw"), output=str(tmp_path / "out"))
+    config = PreprocessingConfig(model_name_or_path="dummy", mode="text")
+
+    monkeypatch.setattr(prepare_dataset_tool, "load_tokenizer", lambda c: object())
+    monkeypatch.setattr(
+        prepare_dataset_tool, "load_input_dataset", lambda a: (_ for _ in ()).throw(FileNotFoundError("missing input"))
+    )
+    with pytest.raises(FileNotFoundError, match="missing input"):
+        prepare_dataset_tool.run_dataset_preparation(args, config)
+
+    class _LocalError(Exception):
+        pass
+
+    monkeypatch.setattr(
+        prepare_dataset_tool, "load_input_dataset", lambda a: (_ for _ in ()).throw(_LocalError("unpicklable"))
+    )
+    with pytest.raises(RuntimeError, match="exited with code 1"):
+        prepare_dataset_tool.run_dataset_preparation(args, config)
+
+    ctx = multiprocessing.get_context("fork")
+    started, child_pid = ctx.Event(), ctx.Value("i", 0)
+
+    def _slow_load(a):
+        child_pid.value = os.getpid()
+        started.set()
+        time.sleep(0.05)
+        return DatasetDict({"train": Dataset.from_dict({"text": ["hello"]})})
+
+    def _failing_tokenizer(c):
+        assert started.wait(timeout=5.0)
+        raise RuntimeError("tokenizer unavailable")
+
+    monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", _slow_load)
+    monkeypatch.setattr(prepare_dataset_tool, "load_tokenizer", _failing_tokenizer)
+    with pytest.raises(RuntimeError, match="tokenizer unavailable"):
+        prepare_dataset_tool.run_dataset_preparation(args, config)
+    assert child_pid.value > 0
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid.value, 0)
 
 
 if __name__ == "__main__":

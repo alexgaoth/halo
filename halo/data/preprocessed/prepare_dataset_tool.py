@@ -4,20 +4,22 @@ arguments, input, staging and the publish to a local path, S3 or the Hub."""
 import contextlib
 import hashlib
 import logging
+import multiprocessing
 import os
 import shutil
 import sys
 from dataclasses import dataclass, field
+from multiprocessing.connection import Connection
 
 from accelerate import PartialState
-from datasets import Dataset, DatasetDict
+from datasets import Dataset, DatasetDict, disable_progress_bar
 from filelock import FileLock, Timeout
 from huggingface_hub import HfApi, upload_folder
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
 from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTokenizer
 
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
-from halo.data.bpe.encoder import warm_native_bpe_build
+from halo.data.bpe.encoder import resolve_cached_encoder_key, warm_native_bpe_build
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
@@ -284,6 +286,49 @@ def bake(
     logger.info("=" * 60)
 
 
+def _send_input_dataset(args: PrepareDatasetArguments, recv_conn: Connection, send_conn: Connection) -> None:
+    """Forked child: send ``load_input_dataset(args)``, or the exception it raised, to the parent."""
+    recv_conn.close()
+    # The child's progress bars would run into the parent's log lines on the shared stderr.
+    disable_progress_bar()
+    try:
+        result = load_input_dataset(args)
+    except Exception as exc:
+        result = exc
+    with contextlib.suppress(BrokenPipeError):
+        send_conn.send(result)
+
+
+def _load_input_and_tokenizer(
+    args: PrepareDatasetArguments, config: PreprocessingConfig, *, use_native_bpe: bool
+) -> tuple[DatasetDict, object]:
+    """The input dataset and the tokenizer or processor. The dataset loads in a forked child, because the tokenizer and
+    encoder setup hold the GIL; a memory-mapped ``DatasetDict`` crosses the pipe as its cache-file paths."""
+    ctx = multiprocessing.get_context("fork")
+    recv_conn, send_conn = ctx.Pipe(duplex=False)
+    child = ctx.Process(target=_send_input_dataset, args=(args, recv_conn, send_conn))
+    child.start()
+    send_conn.close()
+    try:
+        tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+        if use_native_bpe:
+            resolve_cached_encoder_key(tokenizer_or_processor)
+        try:
+            dataset = recv_conn.recv()
+        except EOFError as exc:
+            child.join()
+            raise RuntimeError(
+                f"The input dataset loader process exited with code {child.exitcode} before sending the dataset; "
+                "its traceback is in the log above."
+            ) from exc
+    finally:
+        recv_conn.close()
+        child.join()
+    if isinstance(dataset, Exception):
+        raise dataset
+    return dataset, tokenizer_or_processor
+
+
 def run_dataset_preparation(args: PrepareDatasetArguments, config: PreprocessingConfig) -> None:
     """Refused under a multi-process launch and while another run bakes the same output; a dry run stops after the
     summary. The destination is checked before the input loads; a local output is baked beside it and swapped in."""
@@ -347,8 +392,7 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_remote_output(output_type, output_key, scratch, args)
         use_native_bpe = not config.is_vlm and config.mode == "text" and config.tokenizer_backend != "gigatoken"
         with warm_native_bpe_build() if use_native_bpe else contextlib.nullcontext():
-            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-            dataset = load_input_dataset(args)
+            dataset, tokenizer_or_processor = _load_input_and_tokenizer(args, config, use_native_bpe=use_native_bpe)
             require_declared_columns(dataset, config, args.input)
             try:
                 bake(dataset, tokenizer_or_processor, config, staged, scratch)

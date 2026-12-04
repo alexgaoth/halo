@@ -278,13 +278,15 @@ tekken regex split with `ByteLevel`, plain BPE with optional `ignore_merges`; `h
 text path uses a native C++ encoder. On a non-VLM `--mode text` bake with the `hf` backend, `warm_native_bpe_build`
 starts the `g++` build into `$XDG_CACHE_HOME` or `$TMPDIR` while the tokenizer and dataset load, and
 `build_shared_library` collects the result (or compiles lazily on other paths) before verifying parity against the HF
-backend. When a batch carries a non-null Arrow `string` or `large_string` column, the encoder reads its UTF-8 and
-offset buffers directly, applies truncation and EOS append in C++ into Python-owned buffers, splices any per-document
-fallback rows, and returns a PyArrow table without materializing Python lists; plain mappings and null-bearing batches
-stay on the Python path. Documents with non-NFC-inert codepoints (and no raw added tokens) under an `NFC` normalizer
-are normalized with the backend's Rust normalizer and re-encoded natively with the inertness check off; documents that
-contain an added token before or after normalization, or invalid UTF-8, fall back per document to HF. A missing or
-failing `g++` build warns once and keeps the HF path.
+backend. `run_dataset_preparation` loads the input dataset in a forked child process, which sends the memory-mapped
+`DatasetDict` back over a pipe, while the parent loads the tokenizer or processor and builds the native encoder; the
+child is reaped before any worker pool forks. When a batch carries a non-null Arrow `string` or `large_string` column,
+the encoder reads its UTF-8 and offset buffers directly, applies truncation and EOS append in C++ into Python-owned
+buffers, splices any per-document fallback rows, and returns a PyArrow table without materializing Python lists; plain
+mappings and null-bearing batches stay on the Python path. Documents with non-NFC-inert codepoints (and no raw added
+tokens) under an `NFC` normalizer are normalized with the backend's Rust normalizer and re-encoded natively with the
+inertness check off; documents that contain an added token before or after normalization, or invalid UTF-8, fall back
+per document to HF. A missing or failing `g++` build warns once and keeps the HF path.
 
 When `multiprocess` uses the `fork` start method, multi-worker maps hand workers the callable through fork memory with
 no pickle payload (`_PickledOnceCallable`, `halo/data/pipeline/coordinated_map.py`). Under `spawn` or `forkserver`, the
