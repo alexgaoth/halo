@@ -13,6 +13,7 @@ from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, Preproc
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
 from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
+from halo.data.tokenizer_memo import tokenizer_length
 from halo.data.vlm_detection import carried_image_columns
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 
@@ -211,7 +212,7 @@ def preprocess_dataset(
     tokenized = _tokenize_splits(splits, tokenizer_or_processor, config, eos_token_ids)
     metadata = PreprocessedDatasetMetadata(
         model_name=config.model_name_or_path,
-        tokenizer_vocab_size=len(tokenizer),
+        tokenizer_vocab_size=tokenizer_length(tokenizer),
         # The processor's for a VLM bake: it renders with a template of its own.
         rendered_chat_template=tokenizer_or_processor.chat_template if config.mode == "chat" else None,
         eos_token_ids=sorted(eos_token_ids) if eos_token_ids is not None else None,

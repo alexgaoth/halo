@@ -15,6 +15,7 @@ from typing import Any
 from datasets import Dataset, DatasetDict
 from transformers import ProcessorMixin
 
+from halo.data.tokenizer_memo import tokenizer_backend_str, tokenizer_length
 from halo.log import warn_once
 
 logger = logging.getLogger(__name__)
@@ -106,7 +107,7 @@ def _tokenizer_content_sig(val: Any) -> str | None:
     try:
         backend = getattr(val, "backend_tokenizer", None)
         if backend is not None:
-            serialized = backend.to_str()
+            serialized = tokenizer_backend_str(backend)
             canonical = _canonical_backend_state(serialized)
             if canonical is not None:
                 return hashlib.md5(canonical.encode()).hexdigest()[:16]
@@ -144,7 +145,7 @@ def _leaf_tokenizer_identity(val: Any) -> str | None:
     if name_or_path is None and vocab_size is None:
         return None
     try:
-        length = len(val)
+        length = tokenizer_length(val)
     except TypeError:
         length = None
     specials = ":".join(

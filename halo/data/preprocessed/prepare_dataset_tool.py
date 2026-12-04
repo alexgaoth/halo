@@ -29,6 +29,7 @@ from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
 from halo.data.sources.s3_client import S3Client
+from halo.data.tokenizer_memo import tokenizer_length, tokenizer_memo_scope
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
@@ -89,7 +90,7 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
     apply_tokenizer_overrides(tokenizer, config)
 
-    logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
+    logger.info(f"Tokenizer vocab size: {tokenizer_length(tokenizer)}")
     logger.info(f"Pad token: {tokenizer.pad_token}")
     logger.info(f"EOS token: {tokenizer.eos_token}")
 
@@ -105,7 +106,7 @@ def load_vlm_processor(config: PreprocessingConfig):
     adopt_tokenizer_chat_template(processor)
 
     logger.info(f"VLM processor type: {type(processor).__name__}")
-    logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
+    logger.info(f"Tokenizer vocab size: {tokenizer_length(tokenizer)}")
 
     return processor
 
@@ -391,7 +392,10 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
         use_native_bpe = not config.is_vlm and config.mode == "text" and config.tokenizer_backend != "gigatoken"
-        with warm_native_bpe_build() if use_native_bpe else contextlib.nullcontext():
+        with (
+            warm_native_bpe_build() if use_native_bpe else contextlib.nullcontext(),
+            tokenizer_memo_scope(),
+        ):
             dataset, tokenizer_or_processor = _load_input_and_tokenizer(args, config, use_native_bpe=use_native_bpe)
             require_declared_columns(dataset, config, args.input)
             try:

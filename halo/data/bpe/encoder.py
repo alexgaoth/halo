@@ -23,6 +23,7 @@ import numpy as np
 import pyarrow as pa
 from transformers import PreTrainedTokenizerBase, PreTrainedTokenizerFast
 
+from halo.data.tokenizer_memo import tokenizer_backend_str
 from halo.log import warn_once
 
 logger = logging.getLogger(__name__)
@@ -960,7 +961,7 @@ def _resolve_tokenizer_key(tokenizer: Any) -> tuple[str, str] | None:
     if not callable(getattr(backend, "to_str", None)):
         logger.debug("Native BPE encoder unsupported for tokenizer: backend_tokenizer missing to_str")
         return None
-    serialized = backend.to_str()
+    serialized = tokenizer_backend_str(backend)
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest(), serialized
 
 
