@@ -1,0 +1,23 @@
+[compare] scratch root /tmp/track-root-ab (from --root)
+[compare] gemma4-26b-a4b-data-processing-cpu16: 10 measured launches and 2 discarded warm-up launches, each a cold data-processing run over the whole sample on 16 pinned CPUs. A launch an earlier run of the same base, head and kit finished is read back.
+
+Fetching 7 files:   0%|          | 0/7 [00:00<?, ?it/s]
+Fetching 7 files: 100%|██████████| 7/7 [00:00<00:00, 2234.07it/s]
+[compare] gemma4-26b-a4b-data-processing-cpu16 whole sample head in /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/warm-up-head
+[compare] gemma4-26b-a4b-data-processing-cpu16 whole sample base in /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/warm-up-base
+[compare] gemma4-26b-a4b-data-processing-cpu16 whole sample base in /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/base-1
+[compare] gemma4-26b-a4b-data-processing-cpu16 whole sample head in /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-1
+[compare] gemma4-26b-a4b-data-processing-cpu16 whole sample head in /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-2
+[compare] gemma4-26b-a4b-data-processing-cpu16 whole sample base in /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/base-2
+[compare] gemma4-26b-a4b-data-processing-cpu16 whole sample base in /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/base-3
+[compare] gemma4-26b-a4b-data-processing-cpu16 whole sample head in /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-3
+[compare] gemma4-26b-a4b-data-processing-cpu16 whole sample head in /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-4
+[compare] gemma4-26b-a4b-data-processing-cpu16 whole sample base in /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/base-4
+[compare] gemma4-26b-a4b-data-processing-cpu16 whole sample base in /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/base-5
+[compare] gemma4-26b-a4b-data-processing-cpu16 whole sample head in /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-5
+gemma4-26b-a4b-data-processing-cpu16: base f08583f65e4b, head 77e4a6098a5e
+CPU only: 16 map workers on CPUs 0-15
+point                          base rows/s         head rows/s  speedup  checks
+whole sample                       3,036.7             7,027.4    2.314  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
+gain (geometric mean over 1 of 1 points): 2.314 (+131.4%, 1 points outside noise)
+[compare] wrote /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/result.json
