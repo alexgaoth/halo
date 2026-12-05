@@ -1,9 +1,9 @@
 {
   "status": "ok",
-  "container_id": "ta-01M916MR8TYVCSVXM11Z9K70CR",
-  "setup_wall_s": 5.8,
+  "container_id": "ta-01M923MBBXBFH6HMRBVMBBJD3R",
+  "setup_wall_s": 5.15,
   "checkout_base": {
-    "repo_dir": "/tmp/phase5-base",
+    "repo_dir": "/tmp/round6-base",
     "requested_sha": "f08583f65e4bb927f0f3d61d6d16daaa01ef7824",
     "resolved_sha": "f08583f65e4bb927f0f3d61d6d16daaa01ef7824",
     "git_status_porcelain": "",
@@ -22,9 +22,9 @@
     }
   },
   "checkout_head": {
-    "repo_dir": "/tmp/phase5-head",
-    "requested_sha": "5759e7b91d1cdf9532f03a1d6722ca2dd97e2eb4",
-    "resolved_sha": "5759e7b91d1cdf9532f03a1d6722ca2dd97e2eb4",
+    "repo_dir": "/tmp/round6-head",
+    "requested_sha": "f929f4cd04c6302277459836e70be3ad4be8754f",
+    "resolved_sha": "f929f4cd04c6302277459836e70be3ad4be8754f",
     "git_status_porcelain": "",
     "git_status_empty": true,
     "symlinks": {
@@ -108,7 +108,7 @@
   "cgroup_v2_cpu_stat_exists": false,
   "cgroup_v2_cpu_stat_path": null,
   "all_cpu_stat_paths": [],
-  "proc_self_cgroup": "7:pids:/ta-01M916MR8TYVCSVXM11Z9K70CR\n6:memory:/ta-01M916MR8TYVCSVXM11Z9K70CR\n5:job:/ta-01M916MR8TYVCSVXM11Z9K70CR\n4:devices:/ta-01M916MR8TYVCSVXM11Z9K70CR\n3:cpuset:/ta-01M916MR8TYVCSVXM11Z9K70CR\n2:cpuacct:/ta-01M916MR8TYVCSVXM11Z9K70CR\n1:cpu:/ta-01M916MR8TYVCSVXM11Z9K70CR\n",
+  "proc_self_cgroup": "7:pids:/ta-01M923MBBXBFH6HMRBVMBBJD3R\n6:memory:/ta-01M923MBBXBFH6HMRBVMBBJD3R\n5:job:/ta-01M923MBBXBFH6HMRBVMBBJD3R\n4:devices:/ta-01M923MBBXBFH6HMRBVMBBJD3R\n3:cpuset:/ta-01M923MBBXBFH6HMRBVMBBJD3R\n2:cpuacct:/ta-01M923MBBXBFH6HMRBVMBBJD3R\n1:cpu:/ta-01M923MBBXBFH6HMRBVMBBJD3R\n",
   "cgroup_cpu_files": {
     "/sys/fs/cgroup/cpu/cpu.cfs_period_us": "100000",
     "/sys/fs/cgroup/cpu/cpu.cfs_quota_us": "3200000"
@@ -117,7 +117,7 @@
   "lscpu": {
     "cmd": "lscpu",
     "returncode": 0,
-    "stdout": "Architecture:        x86_64\nCPU op-mode(s):      32-bit, 64-bit\nAddress sizes:       46 bits physical, 48 bits virtual\nByte Order:          Little Endian\nCPU(s):              32\nOn-line CPU(s) list: 0-31\nVendor ID:           AuthenticAMD\nModel name:          unknown\nCPU family:          25\nModel:               1\nThread(s) per core:  1\nCore(s) per socket:  32\nSocket(s):           1\nStepping:            unknown\nBogoMIPS:            3598.57\nFlags:               fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm pni pclmulqdq monitor ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm cmp_legacy cr8_legacy abm sse4a misalignsse 3dnowprefetch topoext perfctr_core fsgsbase bmi1 avx2 smep bmi2 invpcid rdseed adx smap clwb sha_ni xsaveopt xsavec xgetbv1 vaes vpclmulqdq rdpid\nHypervisor vendor:   KVM\nVirtualization type: full\nNUMA node(s):        1\nNUMA node0 CPU(s):   0-31\n",
+    "stdout": "Architecture:        x86_64\nCPU op-mode(s):      32-bit, 64-bit\nAddress sizes:       46 bits physical, 48 bits virtual\nByte Order:          Little Endian\nCPU(s):              32\nOn-line CPU(s) list: 0-31\nVendor ID:           GenuineIntel\nModel name:          unknown\nCPU family:          6\nModel:               143\nThread(s) per core:  1\nCore(s) per socket:  32\nSocket(s):           1\nStepping:            unknown\nBogoMIPS:            2000.00\nFlags:               fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm pni pclmulqdq dtes64 ssse3 fma cx16 pdcm pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid avx512f avx512dq rdseed adx smap clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves avx_vnni avx512_bf16 avx512vbmi umip pku ospke avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg avx512_vpopcntdq la57 rdpid cldemote movdiri movdir64b fsrm md_clear serialize tsxldtrk avx512_fp16 flush_l1d arch_capabilities\nNUMA node(s):        1\nNUMA node0 CPU(s):   0-31\n",
     "stderr": ""
   },
   "proc_cpuinfo_model_name": "unknown",
@@ -131,13 +131,13 @@
     "proc_version_contains_gvisor": true,
     "dmesg_contains_gvisor": true,
     "dmesg_returncode": 0,
-    "dmesg_head": "[    0.000000] Starting gVisor...\n[    0.283833] Adversarially training Redcode AI...\n[    0.439500] Moving files to filing cabinet...\n[    0.560693] Recruiting cron-ies...\n[    0.739571] Digging up root...\n[    0.931286] Forking spaghetti code...\n[    1.049424] Generating random numbers by fair dice roll...\n[    1.305651] Mounting deweydecimalfs...\n[    1.453851] Asking an AI agent to fix the bugs...\n[    1.690605] Creating cloned children...\n[    1.980797] Constructing home...\n[    2.284728] Ready!",
+    "dmesg_head": "[    0.000000] Starting gVisor...\n[    0.544838] Checking naughty and nice process list...\n[    0.773604] Letting the watchdogs out...\n[    1.161545] Politicking the oom killer...\n[    1.575636] Asking an AI agent to fix the bugs...\n[    1.973963] Constructing home...\n[    2.262351] Verifying that no non-zero bytes made their way into /dev/zero...\n[    2.616820] Forking spaghetti code...\n[    2.771761] Reticulating splines...\n[    2.800271] Segmenting fault lines...\n[    3.060973] Accelerating teletypewriter to 9600 baud...\n[    3.420899] Ready!",
     "dmesg_stderr": ""
   },
   "which_python": "/usr/bin/python",
   "python_version_cli": "Python 3.12.3",
-  "halo_file": "/tmp/phase5-head/halo/__init__.py",
-  "mem_total_gib": 1024.0,
+  "halo_file": "/tmp/round6-head/halo/__init__.py",
+  "mem_total_gib": 849.86,
   "tmp_free_gib": 511.75,
   "versions": {
     "python": "3.12.3",
@@ -173,11 +173,11 @@
     "stdout": "steps: 0\nmax_batch_probe: 0\nchecks:\n- batch_digests\nscript: scripts/before_training/prepare_dataset.py\nrecipe: scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml\nconfig: scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml\nlauncher: preparation\nnproc: 0\ndp: 0\npoints: []\nenv:\n  HALO_DATASET_NUM_PROC: '16'\ndataset:\n  id: HuggingFaceFW/fineweb-edu\n  config: sample-10BT\n  split: train\n  revision: 87f09149ef4734204d70ed1d046ddc9ca3f2b8f9\n  file: sample/10BT/000_00000.parquet\n  rows: 100000\n  text_sha256: 387c4828c71b4461d730216b73216f3bd748445a3dada02bd49e5a1d554933c5\nstatus: ready\nid: qwen3-4b-tokenization-cpu16\ncategory: tokenization\nmethod: tokenization\nunit: text-tokens\nmodel:\n  id: Qwen/Qwen3-4B-Instruct-2507\n  revision: cdbee75f17c01a7cc42f958dc650907174af0554\nfits: CPU only. One run, 4.36 M tokens/s, 23.8 s per tokenize stage, about 38 s per launch. 103,997,880 tokens.\nnotes: As gpt-oss-20b-tokenization-cpu16, with Qwen3's tokenizer.\n\nA full run at 3 repeats is 6 measured launches and 2 discarded warm-up launches, each a cold tokenization run over the whole sample on 16 pinned CPUs.\n",
     "stderr": ""
   },
-  "step_wall_seconds": 28.63,
-  "container_elapsed_seconds": 34.46,
-  "remaining_timeout_seconds": 2665.54,
-  "remaining_cost_cap_seconds": 2143.18,
-  "effective_remaining_seconds": 2143.18,
-  "estimated_cost_usd_h100_cpu_ram": 0.0475,
-  "estimated_cost_usd_at_0_08_per_min": 0.0459
+  "step_wall_seconds": 24.88,
+  "container_elapsed_seconds": 30.08,
+  "remaining_timeout_seconds": 2669.92,
+  "remaining_cost_cap_seconds": 2147.56,
+  "effective_remaining_seconds": 2147.56,
+  "estimated_cost_usd_h100_cpu_ram": 0.0414,
+  "estimated_cost_usd_at_0_08_per_min": 0.0401
 }
