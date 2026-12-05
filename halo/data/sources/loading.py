@@ -57,6 +57,13 @@ _DEFAULT_DATA_SEED = 42
 # Separates the ``conversation`` fallback from a declared column, the only one worth failing on.
 _UNDECLARED = object()
 
+# Direct ``datasets`` readers skip ``load_dataset``'s S3 download-count HEAD request (404 on packaged builders).
+_LOCAL_FILE_READERS = {
+    "parquet": Dataset.from_parquet,
+    "json": Dataset.from_json,
+    "csv": Dataset.from_csv,
+}
+
 
 def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
     """S3 URI, Hub (``id:config`` suffix) or local path, auto-detected."""
@@ -91,6 +98,9 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
             if builder is not None:
+                reader = _LOCAL_FILE_READERS.get(builder)
+                if reader is not None:
+                    return DatasetDict({"train": reader(key, keep_in_memory=False)})
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)
         except (FileNotFoundError, OSError, ValueError) as e:
