@@ -1,0 +1,172 @@
+{
+  "status": "ok",
+  "row_id": "gpt-oss-20b-data-processing-cpu16",
+  "container_id": "ta-01M92RQMHBM0S2PF60SVZJZ3PR",
+  "setup_wall_s": 6.79,
+  "checkout_base": {
+    "repo_dir": "/tmp/track-base",
+    "requested_sha": "f08583f65e4bb927f0f3d61d6d16daaa01ef7824",
+    "resolved_sha": "f08583f65e4bb927f0f3d61d6d16daaa01ef7824",
+    "git_status_porcelain": "",
+    "git_status_empty": true,
+    "symlinks": {
+      ".agents/skills": {
+        "exists": true,
+        "is_symlink": true,
+        "target": "../skills"
+      },
+      ".claude/skills": {
+        "exists": true,
+        "is_symlink": true,
+        "target": "../skills"
+      }
+    }
+  },
+  "checkout_head": {
+    "repo_dir": "/tmp/track-head",
+    "requested_sha": "77e4a6098a5ed917f7e7daf1c34974304d770ff7",
+    "resolved_sha": "77e4a6098a5ed917f7e7daf1c34974304d770ff7",
+    "git_status_porcelain": "",
+    "git_status_empty": true,
+    "symlinks": {
+      ".agents/skills": {
+        "exists": true,
+        "is_symlink": true,
+        "target": "../skills"
+      },
+      ".claude/skills": {
+        "exists": true,
+        "is_symlink": true,
+        "target": "../skills"
+      }
+    }
+  },
+  "hf_token_env_present": false,
+  "nvidia_smi": {
+    "cmd": "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv",
+    "returncode": 0,
+    "stdout": "name, memory.total [MiB], driver_version\nNVIDIA H100 80GB HBM3, 81559 MiB, 620.70.06\n",
+    "stderr": ""
+  },
+  "torch_cuda": {
+    "available": true,
+    "device_count": 1,
+    "device_name_0": "NVIDIA H100 80GB HBM3",
+    "capability_0": [
+      9,
+      0
+    ],
+    "halo_detect_gpu_model": "H100_SXM"
+  },
+  "nproc": {
+    "cmd": "nproc",
+    "returncode": 0,
+    "stdout": "16\n",
+    "stderr": ""
+  },
+  "os_cpu_count": 32,
+  "sched_getaffinity_len": 32,
+  "sched_getaffinity": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31
+  ],
+  "halo_cgroup_cpu_quota": 32,
+  "halo_available_cpu_count": 32,
+  "kit_available_cpu_count": 32,
+  "kit_find_unified_cgroup": null,
+  "cgroup_fstype": "tmpfs",
+  "is_cgroup_v2": false,
+  "cgroup_v2_cpu_stat_exists": false,
+  "cgroup_v2_cpu_stat_path": null,
+  "all_cpu_stat_paths": [],
+  "proc_self_cgroup": "7:pids:/ta-01M92RQMHBM0S2PF60SVZJZ3PR\n6:memory:/ta-01M92RQMHBM0S2PF60SVZJZ3PR\n5:job:/ta-01M92RQMHBM0S2PF60SVZJZ3PR\n4:devices:/ta-01M92RQMHBM0S2PF60SVZJZ3PR\n3:cpuset:/ta-01M92RQMHBM0S2PF60SVZJZ3PR\n2:cpuacct:/ta-01M92RQMHBM0S2PF60SVZJZ3PR\n1:cpu:/ta-01M92RQMHBM0S2PF60SVZJZ3PR\n",
+  "cgroup_cpu_files": {
+    "/sys/fs/cgroup/cpu/cpu.cfs_period_us": "100000",
+    "/sys/fs/cgroup/cpu/cpu.cfs_quota_us": "3200000"
+  },
+  "lscpu_model_name": "unknown",
+  "lscpu": {
+    "cmd": "lscpu",
+    "returncode": 0,
+    "stdout": "Architecture:        x86_64\nCPU op-mode(s):      32-bit, 64-bit\nAddress sizes:       46 bits physical, 48 bits virtual\nByte Order:          Little Endian\nCPU(s):              32\nOn-line CPU(s) list: 0-31\nVendor ID:           GenuineIntel\nModel name:          unknown\nCPU family:          6\nModel:               143\nThread(s) per core:  1\nCore(s) per socket:  32\nSocket(s):           1\nStepping:            unknown\nBogoMIPS:            2400.00\nFlags:               fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm pni pclmulqdq ssse3 fma cx16 pdcm pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid avx512f avx512dq rdseed adx smap clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves avx_vnni avx512_bf16 avx512vbmi umip pku ospke waitpkg avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg avx512_vpopcntdq la57 rdpid cldemote movdiri movdir64b fsrm md_clear serialize tsxldtrk avx512_fp16 arch_capabilities\nNUMA node(s):        1\nNUMA node0 CPU(s):   0-31\n",
+    "stderr": ""
+  },
+  "proc_cpuinfo_model_name": "unknown",
+  "proc_cpuinfo_processors": 32,
+  "uname_r": "4.19.0-gvisor",
+  "uname_a": "Linux modal 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016 x86_64 x86_64 x86_64 GNU/Linux",
+  "proc_version": "Linux version 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016",
+  "is_gvisor": true,
+  "gvisor_indicators": {
+    "uname_r_contains_gvisor": true,
+    "proc_version_contains_gvisor": true,
+    "dmesg_contains_gvisor": true,
+    "dmesg_returncode": 0,
+    "dmesg_head": "[    0.000000] Starting gVisor...\n[    0.223993] Checking naughty and nice process list...\n[    0.226414] Creating process schedule...\n[    0.665160] Segmenting fault lines...\n[    1.020902] Granting licence to kill(2)...\n[    1.485477] Gathering forks...\n[    1.564644] DeFUSEing fork bombs...\n[    2.058620] Searching for socket adapter...\n[    2.222093] Reading process obituaries...\n[    2.402783] Politicking the oom killer...\n[    2.845030] Feeding the init monster...\n[    3.077483] Ready!",
+    "dmesg_stderr": ""
+  },
+  "which_python": "/usr/bin/python",
+  "python_version_cli": "Python 3.12.3",
+  "halo_file": "/tmp/track-head/halo/__init__.py",
+  "mem_total_gib": 846.52,
+  "tmp_free_gib": 511.75,
+  "versions": {
+    "python": "3.12.3",
+    "transformers": "5.24.1",
+    "tokenizers": "0.23.1",
+    "datasets": "5.0.1",
+    "pyarrow": "24.0.0",
+    "torch": "2.11.0+cu130",
+    "gigatoken": "0.9.0"
+  },
+  "compare_measure_help_base": {
+    "cmd": "python scripts/benchmarks/reference/compare.py measure --help",
+    "returncode": 0,
+    "stdout": "usage: compare.py measure [-h] [--point POINT] [--root ROOT] [--out OUT]\n                          [--timeout TIMEOUT]\n                          row\n\npositional arguments:\n  row\n\noptions:\n  -h, --help         show this help message and exit\n  --point POINT      <seq>x<batch> with a fixed batch; a training row needs\n                     one, a preparation none\n  --root ROOT        scratch directory (default: $REF_ROOT, else\n                     $HALO_DATA_ROOT/reference, else ~/.cache/halo-reference)\n  --out OUT          launch directory (default:\n                     <root>/measure/<row>/<seq>x<batch>, or .../sample)\n  --timeout TIMEOUT  seconds for the launch\n",
+    "stderr": ""
+  },
+  "compare_measure_help_head": {
+    "cmd": "python scripts/benchmarks/reference/compare.py measure --help",
+    "returncode": 0,
+    "stdout": "usage: compare.py measure [-h] [--point POINT] [--root ROOT] [--out OUT]\n                          [--timeout TIMEOUT]\n                          row\n\npositional arguments:\n  row\n\noptions:\n  -h, --help         show this help message and exit\n  --point POINT      <seq>x<batch> with a fixed batch; a training row needs\n                     one, a preparation none\n  --root ROOT        scratch directory (default: $REF_ROOT, else\n                     $HALO_DATA_ROOT/reference, else ~/.cache/halo-reference)\n  --out OUT          launch directory (default:\n                     <root>/measure/<row>/<seq>x<batch>, or .../sample)\n  --timeout TIMEOUT  seconds for the launch\n",
+    "stderr": ""
+  },
+  "compare_measure_help_identical": true,
+  "step_wall_seconds": 19.08,
+  "container_elapsed_seconds": 25.89,
+  "remaining_timeout_seconds": 2674.11,
+  "remaining_cost_cap_seconds": 1425.87,
+  "effective_remaining_seconds": 1425.87,
+  "estimated_cost_usd_h100_cpu_ram": 0.0357,
+  "estimated_cost_usd_at_0_08_per_min": 0.0345
+}
