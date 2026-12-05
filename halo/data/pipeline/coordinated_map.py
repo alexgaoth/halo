@@ -59,7 +59,9 @@ _PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].defau
 _BALANCED_MAP_KWARGS = frozenset(
     {"batched", "batch_size", "features", "remove_columns", "fn_kwargs", "writer_batch_size"}
 )
-_BYTE_LENGTH_TYPES = (pa.types.is_string, pa.types.is_large_string, pa.types.is_binary, pa.types.is_large_binary)
+_STRING_TYPES = (pa.types.is_string, pa.types.is_large_string)
+_BYTE_LENGTH_TYPES = (*_STRING_TYPES, pa.types.is_binary, pa.types.is_large_binary)
+_FUSED_PACK_STRATEGIES = frozenset({"bfd", "bfd_split"})
 
 
 def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> pa.Table:
@@ -288,47 +290,123 @@ def _typed_map_work(
     return lambda **kwargs: merge_retyped_columns(run(**kwargs), operation_name)
 
 
+def _column_byte_lengths(dataset: Dataset, column: str) -> np.ndarray:
+    lengths = pc.fill_null(pc.binary_length(dataset.data.column(column)), 0).to_numpy(zero_copy_only=False)
+    if dataset._indices is not None:
+        lengths = lengths[dataset._indices.column("indices").to_numpy(zero_copy_only=False)]
+    return lengths
+
+
+def _cut_prefix_balanced(prefix: np.ndarray, num_shards: int) -> list[int]:
+    count = len(prefix) - 1
+    total = int(prefix[-1])
+    if total == 0:
+        cuts = np.linspace(0, count, num_shards + 1, dtype=np.int64)[1:-1]
+    else:
+        targets = total * np.arange(1, num_shards) / num_shards
+        hi = np.minimum(np.searchsorted(prefix, targets, side="right"), count)
+        lo = np.maximum(hi - 1, 0)
+        cuts = np.where((targets - prefix[lo]) < (prefix[hi] - targets), lo, hi)
+    return [0, *cuts.tolist(), count]
+
+
 def _resolve_balanced_ranges(dataset: Dataset, column: str, num_proc: int) -> list[tuple[int, int]]:
     """Contiguous ``[start, end)`` slices partitioning ``dataset`` into at most ``num_proc`` byte-balanced shards."""
     n, num_shards = len(dataset), min(num_proc, len(dataset))
     if num_shards <= 1:
         return [(0, n)] if n else []
-    lengths = pc.fill_null(pc.binary_length(dataset.data.column(column)), 0).to_numpy(zero_copy_only=False)
-    if dataset._indices is not None:
-        lengths = lengths[dataset._indices.column("indices").to_numpy(zero_copy_only=False)]
-    prefix = np.concatenate(([0], np.cumsum(lengths, dtype=np.int64)))
-    total = int(prefix[-1])
-    if total == 0:
-        cuts = np.linspace(0, n, num_shards + 1, dtype=np.int64)[1:-1]
-    else:
-        targets = total * np.arange(1, num_shards) / num_shards
-        hi = np.minimum(np.searchsorted(prefix, targets, side="right"), n)
-        lo = np.maximum(hi - 1, 0)
-        cuts = np.where((targets - prefix[lo]) < (prefix[hi] - targets), lo, hi)
-    bounds = [0, *cuts.tolist(), n]
+    prefix = np.concatenate(([0], np.cumsum(_column_byte_lengths(dataset, column), dtype=np.int64)))
+    bounds = _cut_prefix_balanced(prefix, num_shards)
     return [(s, e) for s, e in zip(bounds, bounds[1:], strict=False) if s < e]
 
 
+def _resolve_kept_block_ranges(
+    dataset: Dataset, column: str, num_proc: int, block_size: int = _PACK_BATCH_ROWS
+) -> tuple[list[tuple[int, int, int]], int]:
+    """``(shards, kept_total)`` partitioning ``dataset`` into byte-balanced ``(start, end, expected_kept)`` slices
+    cut on multiples of ``block_size`` non-null, non-empty rows."""
+    n = len(dataset)
+    lengths = _column_byte_lengths(dataset, column)
+    kept_positions = np.flatnonzero(lengths > 0)
+    kept_total = len(kept_positions)
+    if kept_total == 0:
+        return [], 0
+    num_blocks = (kept_total + block_size - 1) // block_size
+    num_shards = min(num_proc, num_blocks)
+    if num_shards <= 1:
+        return [(0, n, kept_total)], kept_total
+    prefix = np.concatenate(([0], np.cumsum(lengths, dtype=np.int64)))
+    block_raw_bounds = np.empty(num_blocks + 1, dtype=np.int64)
+    block_raw_bounds[0] = 0
+    block_raw_bounds[1:num_blocks] = kept_positions[block_size::block_size]
+    block_raw_bounds[num_blocks] = n
+    block_bounds = _cut_prefix_balanced(prefix[block_raw_bounds], num_shards)
+    shards = [
+        (
+            int(block_raw_bounds[b_start]),
+            int(block_raw_bounds[b_end]),
+            min(b_end * block_size, kept_total) - b_start * block_size,
+        )
+        for b_start, b_end in zip(block_bounds, block_bounds[1:], strict=False)
+        if b_start < b_end
+    ]
+    return shards, kept_total
+
+
 def _map_balanced_slices(
-    slices: dict[str, list[int]], rows: Dataset, map_fn: Callable, batch_size: int | None, schema: pa.Schema | None
+    slices: dict[str, list[int]],
+    rows: Dataset,
+    map_fn: Callable,
+    batch_size: int | None,
+    schema: pa.Schema | None,
+    pack_seq_length: int | None = None,
+    pack_strategy: str | None = None,
 ) -> pa.Table:
-    """Map each ``[start, end)`` slice of ``rows`` in ``batch_size``-row batches and return one Arrow table."""
-    tables: list[pa.Table] = []
+    """Map each ``[start, end)`` slice of ``rows`` in ``batch_size``-row batches and return one Arrow table,
+    packing kept rows in ``_PACK_BATCH_ROWS``-row blocks when ``pack_strategy`` is set."""
     formatter = get_formatter("python", features=rows.features)
-    for start, end in zip(slices["start"], slices["end"], strict=True):
+    packer = _TRL_PACKERS[pack_strategy] if pack_strategy is not None else None
+    expected_counts = slices["expected_kept"] if packer is not None else (None,) * len(slices["start"])
+    results: list[pa.Table] = []
+    for start, end, expected_kept in zip(slices["start"], slices["end"], expected_counts, strict=True):
+        tables: list[pa.Table] = []
         step = batch_size or max(1, end - start)
         for pos in range(start, end, step):
             out = map_fn(LazyBatch(rows[pos : min(pos + step, end)], formatter))
             tbl = out if isinstance(out, pa.Table) else pa.Table.from_pydict(dict(out), schema=schema)
             tables.append(tbl.cast(schema) if schema is not None and tbl.schema != schema else tbl)
-    non_empty = [t for t in tables if t.num_rows > 0]
+        non_empty = [t for t in tables if t.num_rows > 0]
+        if non_empty:
+            shard = non_empty[0] if len(non_empty) == 1 else pa.concat_tables(non_empty)
+        else:
+            shard = schema.empty_table() if schema is not None else (tables[0] if tables else pa.table({}))
+        if packer is not None:
+            if shard.num_rows != expected_kept:
+                raise RuntimeError(
+                    f"Fused tokenize+pack shard [{start}:{end}] kept {shard.num_rows} rows, expected "
+                    f"{expected_kept} from the parent's kept-row mask: pack batch boundaries would diverge."
+                )
+            if "attention_mask" in shard.column_names:
+                shard = shard.drop_columns("attention_mask")
+            results.extend(
+                packer(shard.slice(offset, _PACK_BATCH_ROWS), pack_seq_length)
+                for offset in range(0, shard.num_rows, _PACK_BATCH_ROWS)
+            )
+        elif shard.num_rows > 0 or not results:
+            results.append(shard)
+    non_empty = [t for t in results if t.num_rows > 0]
     if non_empty:
-        return pa.concat_tables(non_empty)
-    return schema.empty_table() if schema is not None else (tables[0] if tables else pa.table({}))
+        return non_empty[0] if len(non_empty) == 1 else pa.concat_tables(non_empty)
+    return results[0] if results else (schema.empty_table() if schema is not None else pa.table({}))
 
 
 def _find_balanced_map_runner(
-    dataset: Dataset | DatasetDict, fn: Callable, num_proc: int, balance_column: str | None, op_kwargs: dict
+    dataset: Dataset | DatasetDict,
+    fn: Callable,
+    num_proc: int,
+    balance_column: str | None,
+    op_kwargs: dict,
+    fused_pack: tuple[int, str, list[tuple[int, int, int]]] | None = None,
 ) -> tuple[Dataset, Callable, dict, int] | None:
     """``(driver, worker, driver_kwargs, workers)`` for a byte-balanced map, or ``None`` for ``Dataset.map``."""
     if not (
@@ -346,19 +424,43 @@ def _find_balanced_map_runner(
     remove = op_kwargs.get("remove_columns")
     removed = {remove} if isinstance(remove, str) else set(remove or ())
     col_type = dataset.data.column(balance_column).type
-    if removed != set(dataset.column_names) or not any(check(col_type) for check in _BYTE_LENGTH_TYPES):
+    allowed_types = _STRING_TYPES if fused_pack is not None else _BYTE_LENGTH_TYPES
+    if removed != set(dataset.column_names) or not any(check(col_type) for check in allowed_types):
         return None
+    features, fn_kwargs = op_kwargs.get("features"), op_kwargs.get("fn_kwargs")
+    worker_kwargs: dict[str, Any] = {
+        "rows": dataset.with_format("arrow"),
+        "map_fn": functools.partial(fn, **fn_kwargs) if fn_kwargs else fn,
+        "batch_size": op_kwargs.get("batch_size", _PACK_BATCH_ROWS),
+        "schema": features.arrow_schema if features is not None else None,
+    }
+    if fused_pack is not None:
+        seq_length, strategy, shards = fused_pack
+        if strategy not in _FUSED_PACK_STRATEGIES or not shards:
+            return None
+        driver = Dataset.from_dict(
+            {
+                "start": [s for s, _, _ in shards],
+                "end": [e for _, e, _ in shards],
+                "expected_kept": [k for _, _, k in shards],
+            }
+        )
+        worker = functools.partial(
+            _map_balanced_slices, **worker_kwargs, pack_seq_length=seq_length, pack_strategy=strategy
+        )
+        driver_kwargs: dict[str, Any] = {
+            "batched": True,
+            "batch_size": 1,
+            "remove_columns": ["start", "end", "expected_kept"],
+        }
+        if op_kwargs.get("writer_batch_size") is not None:
+            driver_kwargs["writer_batch_size"] = op_kwargs["writer_batch_size"]
+        return driver, worker, driver_kwargs, max(1, min(num_proc, len(shards)))
+
     ranges = _resolve_balanced_ranges(dataset, balance_column, num_proc)
     driver = Dataset.from_dict({"start": [s for s, _ in ranges], "end": [e for _, e in ranges]})
-    features, fn_kwargs = op_kwargs.get("features"), op_kwargs.get("fn_kwargs")
-    worker = functools.partial(
-        _map_balanced_slices,
-        rows=dataset.with_format("arrow"),
-        map_fn=functools.partial(fn, **fn_kwargs) if fn_kwargs else fn,
-        batch_size=op_kwargs.get("batch_size", _PACK_BATCH_ROWS),
-        schema=features.arrow_schema if features is not None else None,
-    )
-    driver_kwargs: dict[str, Any] = {"batched": True, "batch_size": 1, "remove_columns": ["start", "end"]}
+    worker = functools.partial(_map_balanced_slices, **worker_kwargs)
+    driver_kwargs = {"batched": True, "batch_size": 1, "remove_columns": ["start", "end"]}
     driver_kwargs.update({k: op_kwargs[k] for k in ("features", "writer_batch_size") if op_kwargs.get(k) is not None})
     return driver, worker, driver_kwargs, max(1, min(num_proc, len(ranges)))
 
@@ -372,6 +474,7 @@ def _cached_map_or_filter(
     op_kwargs: dict,
     cache_key_extras: dict | None = None,
     balance_column: str | None = None,
+    fused_pack: tuple[int, str, list[tuple[int, int, int]]] | None = None,
 ) -> Dataset | DatasetDict:
     """Shared body of the map and filter seams, so they cannot drift on which kwargs they refuse, which callables they
     reject or what enters the cache name."""
@@ -401,9 +504,14 @@ def _cached_map_or_filter(
 
     target = dataset
     if operation == "map" and not json_typed and not json_pinned:
-        balanced = _find_balanced_map_runner(dataset, fn, num_proc, balance_column, op_kwargs)
+        balanced = _find_balanced_map_runner(dataset, fn, num_proc, balance_column, op_kwargs, fused_pack=fused_pack)
         if balanced is not None:
             target, fn, op_kwargs, num_proc = balanced
+    if fused_pack is not None and target is dataset:
+        raise ValueError(
+            f"Fused tokenize+pack was requested for {operation_name}, but the dataset or map arguments "
+            "do not satisfy the balanced runner's preconditions."
+        )
 
     # Wrapped after the naming, which reads the bare callable's source and closure. A coroutine function stays bare:
     # datasets' map and filter pick their async path off the callable they are handed.
@@ -429,6 +537,20 @@ def _cached_map_or_filter(
         )
 
 
+def supports_fused_text_pack(dataset: Dataset | DatasetDict, column: str, num_proc: int, strategy: str) -> bool:
+    """Whether ``dataset`` qualifies for single-pool fused batched map and ``strategy`` packing on ``column``."""
+    if not (
+        isinstance(dataset, Dataset)
+        and _maps_in_workers(num_proc)
+        and dataset.cache_files
+        and len(dataset)
+        and strategy in _FUSED_PACK_STRATEGIES
+        and column in dataset.column_names
+    ):
+        return False
+    return any(check(dataset.data.column(column).type) for check in _STRING_TYPES)
+
+
 def coordinated_map(
     dataset: Dataset | DatasetDict,
     map_fn: Callable,
@@ -443,6 +565,55 @@ def coordinated_map(
     the function's source and closure do not show. ``balance_column`` shards a disk-backed batched map by its bytes."""
     return _cached_map_or_filter(
         "map", dataset, map_fn, desc, num_proc, map_kwargs, cache_key_extras, balance_column=balance_column
+    )
+
+
+def coordinated_map_and_pack(
+    dataset: Dataset,
+    map_fn: Callable,
+    *,
+    balance_column: str,
+    seq_length: int,
+    strategy: str,
+    desc: str | None = None,
+    num_proc: int = DATASET_NUM_PROC,
+    cache_key_extras: dict | None = None,
+    **map_kwargs,
+) -> tuple[Dataset | None, int]:
+    """COLLECTIVE: fuse a byte-balanced batched map with ``strategy`` packing in one worker pool. Returns
+    ``(packed, kept_total)`` with ``packed=None`` when every source row is null or empty."""
+    if strategy not in _FUSED_PACK_STRATEGIES:
+        raise ValueError(f"Fused tokenize+pack supports only {sorted(_FUSED_PACK_STRATEGIES)}, got {strategy!r}.")
+    shards, kept_total = _resolve_kept_block_ranges(dataset, balance_column, num_proc)
+    if kept_total == 0:
+        return None, 0
+    fused_extras = {
+        **(cache_key_extras or {}),
+        "pack_sequences": True,
+        "packing_strategy": strategy,
+        "max_length": seq_length,
+        "fused_pack": True,
+    }
+    packed = _cached_map_or_filter(
+        "map",
+        dataset,
+        map_fn,
+        desc,
+        num_proc,
+        map_kwargs,
+        fused_extras,
+        balance_column=balance_column,
+        fused_pack=(seq_length, strategy, shards),
+    )
+    source_format = dataset.format
+    return (
+        packed.with_format(
+            source_format["type"],
+            columns=list(packed.column_names),
+            output_all_columns=source_format["output_all_columns"],
+            **source_format["format_kwargs"],
+        ),
+        kept_total,
     )
 
 

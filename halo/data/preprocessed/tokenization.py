@@ -21,7 +21,13 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
+from halo.data.pipeline.coordinated_map import (
+    coordinated_filter,
+    coordinated_map,
+    coordinated_map_and_pack,
+    resolve_map_num_proc,
+    supports_fused_text_pack,
+)
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
@@ -291,6 +297,58 @@ def tokenize_dataset(
     tokenized = _bake_labels(tokenized, tokenizer, config, split_name, eos_token_ids)
     _reject_fully_masked_labels(tokenized, split_name)
     return tokenized
+
+
+def uses_fused_text_pack(dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig) -> bool:
+    """Whether ``dataset`` qualifies for single-pool fused raw-text tokenization and packing."""
+    return (
+        not config.is_vlm
+        and config.mode == "text"
+        and config.pack_sequences
+        and config.append_eos
+        and tokenizer.eos_token_id is not None
+        and supports_fused_text_pack(
+            dataset, config.text_field, resolve_map_num_proc(config.num_proc), config.packing_strategy
+        )
+    )
+
+
+def tokenize_and_pack_text_dataset(
+    dataset: Dataset,
+    tokenizer: PreTrainedTokenizer,
+    config: PreprocessingConfig,
+    split_name: str = "train",
+) -> Dataset:
+    """Tokenize and pack a raw-text split in one byte-balanced worker pool (``add_eos=True`` guarantees the
+    parent's non-null, non-empty string mask equals the kept tokenized rows)."""
+    reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
+    tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
+    logger.info(f"Tokenizing and packing {split_name} split ({len(dataset)} examples)...")
+    original_len = len(dataset)
+    packed, kept_len = coordinated_map_and_pack(
+        dataset,
+        _row_processor(config, tokenizer, None),
+        balance_column=config.text_field,
+        seq_length=config.max_length,
+        strategy=config.packing_strategy,
+        desc=f"tokenizing and packing {split_name}",
+        num_proc=resolve_map_num_proc(config.num_proc),
+        remove_columns=list(dataset.column_names),
+        batched=True,
+        features=_TEXT_PACKED_FEATURES,
+    )
+    _report_dropped_rows(
+        original_len,
+        kept_len,
+        config,
+        split_name,
+        stage="tokenization",
+        cause=_TOKENIZATION_DROP_CAUSE,
+        context=f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
+    )
+    if packed is None:
+        raise ValueError(f"Cannot pack the {split_name} split: it has no rows.")
+    return packed
 
 
 def _vision_columns(result: Any) -> dict[str, Any]:
