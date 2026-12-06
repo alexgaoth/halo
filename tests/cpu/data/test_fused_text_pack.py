@@ -685,5 +685,52 @@ def test_native_encoder_worker_state_concurrent_fallbacks(qwen2_nfc_tokenizer):
     assert enc.fallback_docs == 16 * 8  # 8 added-token docs per batch route to HF
 
 
+def test_native_threaded_follower_rank_caps_worker_threads(qwen2_nfc_tokenizer, monkeypatch):
+    """Follower ranks cap native threads to ``max(1, num_proc // local_world_size)`` and pack every block identically."""
+    rows = _mixed_native_with_fallbacks(3_200, seed=71)
+    ds = Dataset.from_dict({"text": rows})
+    cfg_8 = PreprocessingConfig(
+        model_name_or_path="fake/qwen2-nfc",
+        mode="text",
+        max_length=64,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        num_proc=8,
+    )
+    expected = preprocess_dataset(ds, qwen2_nfc_tokenizer, cfg_8)["train"]
+
+    pool_sizes: list[int] = []
+    real_executor = ThreadPoolExecutor
+
+    class _SpyExecutor(real_executor):
+        def __init__(self, max_workers=None, **kwargs):
+            pool_sizes.append(max_workers)
+            super().__init__(max_workers=max_workers, **kwargs)
+
+    monkeypatch.setattr(coordinated_map_mod, "is_fs_load_rank", lambda: False)
+    monkeypatch.setattr(coordinated_map_mod, "get_local_world_size", lambda: 4)
+    monkeypatch.setattr(coordinated_map_mod, "run_load_rank_first", lambda work, _op: work())
+    monkeypatch.setattr(coordinated_map_mod, "ThreadPoolExecutor", _SpyExecutor)
+
+    # num_proc=8 on 4 local ranks -> 2 threads.
+    actual_8 = preprocess_dataset(ds, qwen2_nfc_tokenizer, cfg_8)["train"]
+    assert pool_sizes == [2]
+    _assert_datasets_identical(actual_8, expected)
+
+    # num_proc=2 on 4 local ranks -> effective_proc=1 -> no pool created, all 4 blocks still packed.
+    pool_sizes.clear()
+    cfg_2 = PreprocessingConfig(
+        model_name_or_path="fake/qwen2-nfc",
+        mode="text",
+        max_length=64,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        num_proc=2,
+    )
+    actual_2 = preprocess_dataset(ds, qwen2_nfc_tokenizer, cfg_2)["train"]
+    assert pool_sizes == []
+    _assert_datasets_identical(actual_2, expected)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

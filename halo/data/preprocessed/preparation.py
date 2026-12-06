@@ -98,7 +98,7 @@ def _warn_on_shard_count_ceiling(shard_indices: dict[str, ShardIndex], requested
     )
 
 
-def _reject_unconsumed_image_columns(dataset: Dataset | DatasetDict, config: PreprocessingConfig) -> None:
+def reject_unconsumed_image_columns(dataset: Dataset | DatasetDict, config: PreprocessingConfig) -> None:
     """Refuse a source image column (the spellings the runtime dispatch routes on) no ``images_field`` names:
     tokenization drops every source column, so its images would vanish without a diagnostic."""
     unconsumed = sorted(carried_image_columns(dataset) - {config.images_field})
@@ -200,7 +200,7 @@ def preprocess_dataset(
     output_dir: str | None = None,
 ) -> dict[str, Any]:
     """Returns the baked ``train``/``test`` splits, ``metadata`` and, when sharded, ``shard_indices``."""
-    _reject_unconsumed_image_columns(dataset, config)
+    reject_unconsumed_image_columns(dataset, config)
     train_data, test_data = _resolve_baked_splits(dataset)
 
     # Before tokenizing: training rejects a sharded dataset without a test split; an unsharded one gets a placeholder.

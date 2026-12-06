@@ -3,6 +3,7 @@ deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` 
 
 import contextlib
 import functools
+import hashlib
 import inspect
 import logging
 import os
@@ -64,7 +65,7 @@ _BALANCED_MAP_KWARGS = frozenset(
 )
 _STRING_TYPES = (pa.types.is_string, pa.types.is_large_string)
 _BYTE_LENGTH_TYPES = (*_STRING_TYPES, pa.types.is_binary, pa.types.is_large_binary)
-_FUSED_PACK_STRATEGIES = frozenset({"bfd", "bfd_split"})
+FUSED_PACK_STRATEGIES = frozenset({"bfd", "bfd_split"})
 
 
 def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> pa.Table:
@@ -500,7 +501,7 @@ def _find_balanced_map_runner(
     }
     if fused_pack is not None:
         seq_length, strategy, shards = fused_pack
-        if strategy not in _FUSED_PACK_STRATEGIES or not shards:
+        if strategy not in FUSED_PACK_STRATEGIES or not shards:
             return None
         driver = Dataset.from_dict(
             {
@@ -606,7 +607,7 @@ def supports_native_fused_text_pack(dataset: Dataset | DatasetDict, column: str,
     if not (
         isinstance(dataset, Dataset)
         and len(dataset)
-        and strategy in _FUSED_PACK_STRATEGIES
+        and strategy in FUSED_PACK_STRATEGIES
         and column in dataset.column_names
     ):
         return False
@@ -656,8 +657,8 @@ def coordinated_map_and_pack(
     """COLLECTIVE: fuse a byte-balanced batched map with ``strategy`` packing in one worker pool or in-process
     threads when ``native_encoder`` is given. Returns ``(packed, kept_total)`` with ``packed=None`` when every
     source row is null or empty."""
-    if strategy not in _FUSED_PACK_STRATEGIES:
-        raise ValueError(f"Fused tokenize+pack supports only {sorted(_FUSED_PACK_STRATEGIES)}, got {strategy!r}.")
+    if strategy not in FUSED_PACK_STRATEGIES:
+        raise ValueError(f"Fused tokenize+pack supports only {sorted(FUSED_PACK_STRATEGIES)}, got {strategy!r}.")
     fused_extras = {
         **(cache_key_extras or {}),
         "pack_sequences": True,
@@ -668,18 +669,21 @@ def coordinated_map_and_pack(
     if native_encoder is not None:
         if eos_id is None:
             raise ValueError("eos_id must be provided for native fused tokenize+pack.")
+        # Followers run concurrently across local ranks, so each takes its share of threads as in the forked path.
+        effective_proc = max(1, num_proc // get_local_world_size()) if not is_fs_load_rank() else num_proc
         block_raw_bounds, shard_block_ranges, kept_total = _resolve_kept_block_bounds(
-            dataset, balance_column, num_proc
+            dataset, balance_column, effective_proc
         )
         if kept_total == 0:
             return None, 0
         operation_name = f"map operation ({desc})" if desc else "map operation"
         cache_key = map_cache_file_name("map", map_fn, dataset, desc, map_kwargs, cache_key_extras=fused_extras)
+        fingerprint = hashlib.md5(cache_key.encode()).hexdigest()[:16]
 
         def _run_native() -> Dataset:
             text_col = dataset.data.column(balance_column)
             indices = dataset._indices.column("indices") if dataset._indices is not None else None
-            num_workers = max(1, min(num_proc, len(shard_block_ranges)))
+            num_workers = max(1, min(effective_proc, len(shard_block_ranges)))
             if num_workers == 1:
                 b_start, b_end = shard_block_ranges[0]
                 table = _pack_native_shard(
@@ -714,7 +718,8 @@ def coordinated_map_and_pack(
                     ]
                     shard_tables = [future.result() for future in futures]
                 table = shard_tables[0] if len(shard_tables) == 1 else pa.concat_tables(shard_tables)
-            return Dataset(InMemoryTable(table))
+            # Supplying the deterministic fingerprint avoids hashing the full in-memory Arrow table in Python.
+            return Dataset(InMemoryTable(table), fingerprint=fingerprint)
 
         packed = run_load_rank_first(_run_native, operation_name)
         source_format = dataset.format
