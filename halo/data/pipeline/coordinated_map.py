@@ -3,6 +3,7 @@ deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` 
 
 import contextlib
 import functools
+import hashlib
 import inspect
 import logging
 import os
@@ -10,6 +11,7 @@ import shutil
 import types
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import datasets
@@ -21,9 +23,11 @@ from datasets import Dataset, DatasetDict, load_from_disk
 from datasets import fingerprint as hf_fingerprint
 from datasets.formatting import get_formatter
 from datasets.formatting.formatting import LazyBatch
+from datasets.table import InMemoryTable
 from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _pack_bfd, _pack_wrapped
 
+from halo.data.bpe.encoder import Encoder
 from halo.data.pipeline.map_cache_key import (
     map_cache_file_name,
     packed_cache_file_name,
@@ -61,7 +65,7 @@ _BALANCED_MAP_KWARGS = frozenset(
 )
 _STRING_TYPES = (pa.types.is_string, pa.types.is_large_string)
 _BYTE_LENGTH_TYPES = (*_STRING_TYPES, pa.types.is_binary, pa.types.is_large_binary)
-_FUSED_PACK_STRATEGIES = frozenset({"bfd", "bfd_split"})
+FUSED_PACK_STRATEGIES = frozenset({"bfd", "bfd_split"})
 
 
 def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> pa.Table:
@@ -320,37 +324,98 @@ def _resolve_balanced_ranges(dataset: Dataset, column: str, num_proc: int) -> li
     return [(s, e) for s, e in zip(bounds, bounds[1:], strict=False) if s < e]
 
 
-def _resolve_kept_block_ranges(
+def _resolve_kept_block_bounds(
     dataset: Dataset, column: str, num_proc: int, block_size: int = _PACK_BATCH_ROWS
-) -> tuple[list[tuple[int, int, int]], int]:
-    """``(shards, kept_total)`` partitioning ``dataset`` into byte-balanced ``(start, end, expected_kept)`` slices
+) -> tuple[np.ndarray, list[tuple[int, int]], int]:
+    """``(block_raw_bounds, shard_block_ranges, kept_total)`` partitioning ``dataset`` into byte-balanced block ranges
     cut on multiples of ``block_size`` non-null, non-empty rows."""
     n = len(dataset)
     lengths = _column_byte_lengths(dataset, column)
     kept_positions = np.flatnonzero(lengths > 0)
     kept_total = len(kept_positions)
     if kept_total == 0:
-        return [], 0
+        return np.empty(0, dtype=np.int64), [], 0
     num_blocks = (kept_total + block_size - 1) // block_size
-    num_shards = min(num_proc, num_blocks)
-    if num_shards <= 1:
-        return [(0, n, kept_total)], kept_total
-    prefix = np.concatenate(([0], np.cumsum(lengths, dtype=np.int64)))
     block_raw_bounds = np.empty(num_blocks + 1, dtype=np.int64)
     block_raw_bounds[0] = 0
     block_raw_bounds[1:num_blocks] = kept_positions[block_size::block_size]
     block_raw_bounds[num_blocks] = n
+    num_shards = min(num_proc, num_blocks)
+    if num_shards <= 1:
+        return block_raw_bounds, [(0, num_blocks)], kept_total
+    prefix = np.concatenate(([0], np.cumsum(lengths, dtype=np.int64)))
     block_bounds = _cut_prefix_balanced(prefix[block_raw_bounds], num_shards)
+    shard_block_ranges = [
+        (b_start, b_end) for b_start, b_end in zip(block_bounds, block_bounds[1:], strict=False) if b_start < b_end
+    ]
+    return block_raw_bounds, shard_block_ranges, kept_total
+
+
+def _resolve_kept_block_ranges(
+    dataset: Dataset, column: str, num_proc: int, block_size: int = _PACK_BATCH_ROWS
+) -> tuple[list[tuple[int, int, int]], int]:
+    """``(shards, kept_total)`` partitioning ``dataset`` into byte-balanced ``(start, end, expected_kept)`` slices
+    cut on multiples of ``block_size`` non-null, non-empty rows."""
+    block_raw_bounds, shard_block_ranges, kept_total = _resolve_kept_block_bounds(
+        dataset, column, num_proc, block_size
+    )
     shards = [
         (
             int(block_raw_bounds[b_start]),
             int(block_raw_bounds[b_end]),
             min(b_end * block_size, kept_total) - b_start * block_size,
         )
-        for b_start, b_end in zip(block_bounds, block_bounds[1:], strict=False)
-        if b_start < b_end
+        for b_start, b_end in shard_block_ranges
     ]
     return shards, kept_total
+
+
+def _extract_text_block(text_col: pa.ChunkedArray, indices: pa.ChunkedArray | None, start: int, end: int) -> pa.Array:
+    """Slice ``[start, end)`` of ``text_col`` (respecting ``indices``), drop nulls, and return one contiguous array."""
+    block = (
+        pc.take(text_col, indices.slice(start, end - start))
+        if indices is not None
+        else text_col.slice(start, end - start)
+    )
+    if block.null_count > 0:
+        block = pc.drop_null(block)
+    if isinstance(block, pa.ChunkedArray):
+        return block.chunk(0) if block.num_chunks == 1 else block.combine_chunks()
+    return block
+
+
+def _pack_native_shard(
+    encoder: Encoder,
+    text_col: pa.ChunkedArray,
+    indices: pa.ChunkedArray | None,
+    block_raw_bounds: np.ndarray,
+    b_start: int,
+    b_end: int,
+    kept_total: int,
+    *,
+    eos_id: int,
+    seq_length: int,
+    strategy: str,
+) -> pa.Table:
+    """Encode and pack ``[b_start, b_end)`` blocks on one thread's cloned native state."""
+    tables: list[pa.Table] = []
+    with encoder.worker_state() as state:
+        for b in range(b_start, b_end):
+            start = int(block_raw_bounds[b])
+            end = int(block_raw_bounds[b + 1])
+            expected_kept = min((b + 1) * _PACK_BATCH_ROWS, kept_total) - b * _PACK_BATCH_ROWS
+            arr = _extract_text_block(text_col, indices, start, end)
+            tables.append(
+                encoder.encode_and_pack_arrow_block(
+                    arr,
+                    eos_id=eos_id,
+                    seq_length=seq_length,
+                    strategy=strategy,
+                    expected_kept=expected_kept,
+                    state_handle=state,
+                )
+            )
+    return tables[0] if len(tables) == 1 else pa.concat_tables(tables)
 
 
 def _map_balanced_slices(
@@ -436,7 +501,7 @@ def _find_balanced_map_runner(
     }
     if fused_pack is not None:
         seq_length, strategy, shards = fused_pack
-        if strategy not in _FUSED_PACK_STRATEGIES or not shards:
+        if strategy not in FUSED_PACK_STRATEGIES or not shards:
             return None
         driver = Dataset.from_dict(
             {
@@ -537,18 +602,25 @@ def _cached_map_or_filter(
         )
 
 
-def supports_fused_text_pack(dataset: Dataset | DatasetDict, column: str, num_proc: int, strategy: str) -> bool:
-    """Whether ``dataset`` qualifies for single-pool fused batched map and ``strategy`` packing on ``column``."""
+def supports_native_fused_text_pack(dataset: Dataset | DatasetDict, column: str, strategy: str) -> bool:
+    """Whether ``dataset`` qualifies for in-process native fused raw-text encoding and ``strategy`` packing."""
     if not (
         isinstance(dataset, Dataset)
-        and _maps_in_workers(num_proc)
-        and dataset.cache_files
         and len(dataset)
-        and strategy in _FUSED_PACK_STRATEGIES
+        and strategy in FUSED_PACK_STRATEGIES
         and column in dataset.column_names
     ):
         return False
     return any(check(dataset.data.column(column).type) for check in _STRING_TYPES)
+
+
+def supports_fused_text_pack(dataset: Dataset | DatasetDict, column: str, num_proc: int, strategy: str) -> bool:
+    """Whether ``dataset`` qualifies for single-pool fused batched map and ``strategy`` packing on ``column``."""
+    return (
+        _maps_in_workers(num_proc)
+        and bool(getattr(dataset, "cache_files", None))
+        and supports_native_fused_text_pack(dataset, column, strategy)
+    )
 
 
 def coordinated_map(
@@ -578,15 +650,15 @@ def coordinated_map_and_pack(
     desc: str | None = None,
     num_proc: int = DATASET_NUM_PROC,
     cache_key_extras: dict | None = None,
+    native_encoder: Encoder | None = None,
+    eos_id: int | None = None,
     **map_kwargs,
 ) -> tuple[Dataset | None, int]:
-    """COLLECTIVE: fuse a byte-balanced batched map with ``strategy`` packing in one worker pool. Returns
-    ``(packed, kept_total)`` with ``packed=None`` when every source row is null or empty."""
-    if strategy not in _FUSED_PACK_STRATEGIES:
-        raise ValueError(f"Fused tokenize+pack supports only {sorted(_FUSED_PACK_STRATEGIES)}, got {strategy!r}.")
-    shards, kept_total = _resolve_kept_block_ranges(dataset, balance_column, num_proc)
-    if kept_total == 0:
-        return None, 0
+    """COLLECTIVE: fuse a byte-balanced batched map with ``strategy`` packing in one worker pool or in-process
+    threads when ``native_encoder`` is given. Returns ``(packed, kept_total)`` with ``packed=None`` when every
+    source row is null or empty."""
+    if strategy not in FUSED_PACK_STRATEGIES:
+        raise ValueError(f"Fused tokenize+pack supports only {sorted(FUSED_PACK_STRATEGIES)}, got {strategy!r}.")
     fused_extras = {
         **(cache_key_extras or {}),
         "pack_sequences": True,
@@ -594,6 +666,75 @@ def coordinated_map_and_pack(
         "max_length": seq_length,
         "fused_pack": True,
     }
+    if native_encoder is not None:
+        if eos_id is None:
+            raise ValueError("eos_id must be provided for native fused tokenize+pack.")
+        # Followers run concurrently across local ranks, so each takes its share of threads as in the forked path.
+        effective_proc = max(1, num_proc // get_local_world_size()) if not is_fs_load_rank() else num_proc
+        block_raw_bounds, shard_block_ranges, kept_total = _resolve_kept_block_bounds(
+            dataset, balance_column, effective_proc
+        )
+        if kept_total == 0:
+            return None, 0
+        operation_name = f"map operation ({desc})" if desc else "map operation"
+        cache_key = map_cache_file_name("map", map_fn, dataset, desc, map_kwargs, cache_key_extras=fused_extras)
+        fingerprint = hashlib.md5(cache_key.encode()).hexdigest()[:16]
+
+        def _run_native() -> Dataset:
+            text_col = dataset.data.column(balance_column)
+            indices = dataset._indices.column("indices") if dataset._indices is not None else None
+            num_workers = max(1, min(effective_proc, len(shard_block_ranges)))
+            if num_workers == 1:
+                b_start, b_end = shard_block_ranges[0]
+                table = _pack_native_shard(
+                    native_encoder,
+                    text_col,
+                    indices,
+                    block_raw_bounds,
+                    b_start,
+                    b_end,
+                    kept_total,
+                    eos_id=eos_id,
+                    seq_length=seq_length,
+                    strategy=strategy,
+                )
+            else:
+                with ThreadPoolExecutor(max_workers=num_workers) as pool:
+                    futures = [
+                        pool.submit(
+                            _pack_native_shard,
+                            native_encoder,
+                            text_col,
+                            indices,
+                            block_raw_bounds,
+                            b_start,
+                            b_end,
+                            kept_total,
+                            eos_id=eos_id,
+                            seq_length=seq_length,
+                            strategy=strategy,
+                        )
+                        for b_start, b_end in shard_block_ranges
+                    ]
+                    shard_tables = [future.result() for future in futures]
+                table = shard_tables[0] if len(shard_tables) == 1 else pa.concat_tables(shard_tables)
+            # Supplying the deterministic fingerprint avoids hashing the full in-memory Arrow table in Python.
+            return Dataset(InMemoryTable(table), fingerprint=fingerprint)
+
+        packed = run_load_rank_first(_run_native, operation_name)
+        source_format = dataset.format
+        packed = packed.with_format(
+            source_format["type"],
+            columns=list(packed.column_names),
+            output_all_columns=source_format["output_all_columns"],
+            **source_format["format_kwargs"],
+        )
+        stamp_cache_key(packed, cache_key)
+        return packed, kept_total
+
+    shards, kept_total = _resolve_kept_block_ranges(dataset, balance_column, num_proc)
+    if kept_total == 0:
+        return None, 0
     packed = _cached_map_or_filter(
         "map",
         dataset,
