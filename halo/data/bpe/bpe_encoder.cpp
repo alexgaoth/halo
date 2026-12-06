@@ -596,7 +596,26 @@ static inline bool heap_less(const HeapItem& a, const HeapItem& b) {
     return a.rank < b.rank || (a.rank == b.rank && a.pos < b.pos);
 }
 
-struct BpeEncoder {
+struct PackFrag {
+    int64_t start;
+    int32_t len;
+};
+
+struct PackScratch {
+    Buf<PackFrag> frags;
+    Buf<uint32_t> counts;
+    Buf<uint32_t> sorted_idx;
+    Buf<int32_t> tree;
+    Buf<uint32_t> space_head;
+    Buf<uint32_t> space_tail;
+    Buf<uint32_t> bin_next_in_space;
+    Buf<uint32_t> bin_item_head;
+    Buf<uint32_t> bin_item_tail;
+    Buf<uint32_t> item_next;
+};
+
+struct BpeTables {
+    uint32_t refcount = 1u;
     uint32_t scanner_mode = SCANNER_QWEN2;
     bool has_nfc = false;
     bool ignore_merges = false;
@@ -618,23 +637,18 @@ struct BpeEncoder {
     Buf<TrieNode> trie_nodes;
     Buf<TrieEdge> trie_edges;
 
-    CacheSlot* cache_slots = nullptr;
-    Buf<uint8_t> cache_keys;
-    Buf<int32_t> cache_ids;
-    uint32_t cache_entries = 0;
-
-    Buf<int32_t> out_ids;
-    Buf<int32_t> scratch_piece_ids;
-    Buf<int32_t> scratch_syms;
-    Buf<uint32_t> scratch_prev;
-    Buf<uint32_t> scratch_next;
-    Buf<HeapItem> scratch_heap;
-    bool oom = false;
-
-    ~BpeEncoder() {
+    ~BpeTables() {
         std::free(merge_table);
         std::free(vocab_table);
-        std::free(cache_slots);
+    }
+
+    inline void retain() { __atomic_add_fetch(&refcount, 1u, __ATOMIC_RELAXED); }
+
+    inline void release() {
+        if (__atomic_sub_fetch(&refcount, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            this->~BpeTables();
+            std::free(this);
+        }
     }
 
     bool init(
@@ -686,12 +700,6 @@ struct BpeEncoder {
 
         if (!build_vocab_table(num_vocab, vocab_data, vocab_offsets, vocab_ids)) return false;
         if (!build_added_trie(num_added, added_data, added_offsets)) return false;
-
-        cache_slots = static_cast<CacheSlot*>(std::calloc(kCacheSize, sizeof(CacheSlot)));
-        if (!cache_slots) return false;
-        if (!cache_keys.reserve(1u << 20)) return false;
-        if (!cache_ids.reserve(1u << 19)) return false;
-        if (!out_ids.reserve(1u << 20)) return false;
         return true;
     }
 
@@ -892,6 +900,38 @@ struct BpeEncoder {
             idx = (idx + 1u) & merge_mask;
         }
     }
+};
+
+struct BpeEncoder {
+    BpeTables* tables = nullptr;
+
+    CacheSlot* cache_slots = nullptr;
+    Buf<uint8_t> cache_keys;
+    Buf<int32_t> cache_ids;
+    uint32_t cache_entries = 0;
+
+    Buf<int32_t> out_ids;
+    Buf<int32_t> scratch_piece_ids;
+    Buf<int32_t> scratch_syms;
+    Buf<uint32_t> scratch_prev;
+    Buf<uint32_t> scratch_next;
+    Buf<HeapItem> scratch_heap;
+    PackScratch pack_scratch;
+    bool oom = false;
+
+    ~BpeEncoder() {
+        std::free(cache_slots);
+        if (tables) tables->release();
+    }
+
+    bool init_state(BpeTables* shared_tables) {
+        tables = shared_tables;
+        cache_slots = static_cast<CacheSlot*>(std::calloc(kCacheSize, sizeof(CacheSlot)));
+        if (!cache_slots) return false;
+        if (!cache_keys.reserve(1u << 20)) return false;
+        if (!cache_ids.reserve(1u << 19)) return false;
+        return true;
+    }
 
     inline bool heap_push(const HeapItem& item) {
         if (!scratch_heap.push_back(item)) {
@@ -934,18 +974,19 @@ struct BpeEncoder {
     }
 
     __attribute__((noinline)) void bpe_small(const uint8_t* ptr, uint32_t len, int32_t* dst, uint32_t& dst_len) const {
+        const BpeTables* t = tables;
         int32_t syms[kSmallPieceLimit];
         uint32_t ranks[kSmallPieceLimit];
         int32_t merged[kSmallPieceLimit];
 
         uint32_t n = len;
         for (uint32_t i = 0; i < n; ++i) {
-            syms[i] = byte_token_ids[ptr[i]];
+            syms[i] = t->byte_token_ids[ptr[i]];
         }
         for (uint32_t i = 0; i + 1u < n; ++i) {
             uint32_t r = UINT32_MAX;
             int32_t m = -1;
-            if (lookup_merge(syms[i], syms[i + 1u], r, m)) {
+            if (t->lookup_merge(syms[i], syms[i + 1u], r, m)) {
                 ranks[i] = r;
                 merged[i] = m;
             } else {
@@ -983,7 +1024,7 @@ struct BpeEncoder {
                 }
                 uint32_t r = UINT32_MAX;
                 int32_t m = -1;
-                if (lookup_merge(syms[best_i], syms[best_i + 1u], r, m)) {
+                if (t->lookup_merge(syms[best_i], syms[best_i + 1u], r, m)) {
                     ranks[best_i] = r;
                     merged[best_i] = m;
                 } else {
@@ -993,7 +1034,7 @@ struct BpeEncoder {
             if (best_i > 0u) {
                 uint32_t r = UINT32_MAX;
                 int32_t m = -1;
-                if (lookup_merge(syms[best_i - 1u], syms[best_i], r, m)) {
+                if (t->lookup_merge(syms[best_i - 1u], syms[best_i], r, m)) {
                     ranks[best_i - 1u] = r;
                     merged[best_i - 1u] = m;
                 } else {
@@ -1007,6 +1048,7 @@ struct BpeEncoder {
     }
 
     __attribute__((noinline)) void bpe_large(const uint8_t* ptr, uint32_t len) {
+        const BpeTables* t = tables;
         if (!scratch_syms.resize(len) || !scratch_prev.resize(len) || !scratch_next.resize(len)) {
             oom = true;
             return;
@@ -1018,14 +1060,14 @@ struct BpeEncoder {
         uint32_t* nxt_arr = scratch_next.data;
 
         for (uint32_t i = 0; i < len; ++i) {
-            syms[i] = byte_token_ids[ptr[i]];
+            syms[i] = t->byte_token_ids[ptr[i]];
             prv_arr[i] = (i == 0u) ? UINT32_MAX : (i - 1u);
             nxt_arr[i] = (i + 1u == len) ? UINT32_MAX : (i + 1u);
         }
         for (uint32_t i = 0; i + 1u < len; ++i) {
             uint32_t r = 0;
             int32_t m = 0;
-            if (lookup_merge(syms[i], syms[i + 1u], r, m)) {
+            if (t->lookup_merge(syms[i], syms[i + 1u], r, m)) {
                 if (!heap_push(HeapItem{r, i, syms[i], syms[i + 1u], m})) return;
             }
         }
@@ -1048,14 +1090,14 @@ struct BpeEncoder {
             if (prv != UINT32_MAX) {
                 uint32_t r = 0;
                 int32_t m = 0;
-                if (lookup_merge(syms[prv], top.merged_id, r, m)) {
+                if (t->lookup_merge(syms[prv], top.merged_id, r, m)) {
                     if (!heap_push(HeapItem{r, prv, syms[prv], top.merged_id, m})) return;
                 }
             }
             if (nnxt != UINT32_MAX) {
                 uint32_t r = 0;
                 int32_t m = 0;
-                if (lookup_merge(top.merged_id, syms[nnxt], r, m)) {
+                if (t->lookup_merge(top.merged_id, syms[nnxt], r, m)) {
                     if (!heap_push(HeapItem{r, pos, top.merged_id, syms[nnxt], m})) return;
                 }
             }
@@ -1071,24 +1113,25 @@ struct BpeEncoder {
     }
 
     __attribute__((noinline)) void encode_piece(const uint8_t* ptr, uint32_t len, OutSink& out) {
+        const BpeTables* t = tables;
         if (len == 1u) {
-            if (!out.push_back(byte_token_ids[ptr[0]])) oom = true;
+            if (!out.push_back(t->byte_token_ids[ptr[0]])) oom = true;
             return;
         }
         // Under ignore_merges, a piece present whole in model.vocab emits directly before any merge.
-        if (ignore_merges && vocab_table) {
+        if (t->ignore_merges && t->vocab_table) {
             int32_t vid = 0;
-            if (lookup_vocab(ptr, len, vid)) {
+            if (t->lookup_vocab(ptr, len, vid)) {
                 if (!out.push_back(vid)) oom = true;
                 return;
             }
         }
         if (len == 2u) {
-            int32_t b0 = byte_token_ids[ptr[0]];
-            int32_t b1 = byte_token_ids[ptr[1]];
+            int32_t b0 = t->byte_token_ids[ptr[0]];
+            int32_t b1 = t->byte_token_ids[ptr[1]];
             uint32_t r = 0;
             int32_t m = 0;
-            if (lookup_merge(b0, b1, r, m)) {
+            if (t->lookup_merge(b0, b1, r, m)) {
                 if (!out.push_back(m)) oom = true;
             } else {
                 int32_t pair[2] = {b0, b1};
@@ -1153,7 +1196,7 @@ struct BpeEncoder {
         const uint8_t* data, uint32_t len, bool check_nfc, bool truncate, OutSink& sink
     ) {
         if (len == 0u) return 0u;
-        if (contains_added_token(data, len)) return FALLBACK_HF;
+        if (tables->contains_added_token(data, len)) return FALLBACK_HF;
 
         uint8_t scan_reason = check_nfc ? FALLBACK_NFC : FALLBACK_HF;
         size_t doc_start = sink.current_len();
@@ -1184,9 +1227,9 @@ struct BpeEncoder {
     using EncodeDocFn = uint8_t (BpeEncoder::*)(const uint8_t*, uint32_t, bool, bool, OutSink&);
 
     EncodeDocFn resolve_doc_encoder() const {
-        if (scanner_mode == SCANNER_QWEN2) return &BpeEncoder::encode_doc_impl<SCANNER_QWEN2>;
-        if (scanner_mode == SCANNER_O200K) return &BpeEncoder::encode_doc_impl<SCANNER_O200K>;
-        if (scanner_mode == SCANNER_TEKKEN) return &BpeEncoder::encode_doc_impl<SCANNER_TEKKEN>;
+        if (tables->scanner_mode == SCANNER_QWEN2) return &BpeEncoder::encode_doc_impl<SCANNER_QWEN2>;
+        if (tables->scanner_mode == SCANNER_O200K) return &BpeEncoder::encode_doc_impl<SCANNER_O200K>;
+        if (tables->scanner_mode == SCANNER_TEKKEN) return &BpeEncoder::encode_doc_impl<SCANNER_TEKKEN>;
         return nullptr;
     }
 
@@ -1201,7 +1244,7 @@ struct BpeEncoder {
     ) {
         EncodeDocFn doc_fn = resolve_doc_encoder();
         if (!doc_fn) return -1;
-        bool nfc = has_nfc && check_nfc;
+        bool nfc = tables->has_nfc && check_nfc;
         OutSink sink{};
         sink.grow = &out_ids;
 
@@ -1248,7 +1291,7 @@ struct BpeEncoder {
     ) {
         EncodeDocFn doc_fn = resolve_doc_encoder();
         if (!doc_fn) return -1;
-        bool nfc = has_nfc && check_nfc;
+        bool nfc = tables->has_nfc && check_nfc;
         OutSink sink{};
         sink.data = out_ids_buf;
         sink.cap = (size_t)out_ids_cap;
@@ -1306,6 +1349,203 @@ struct BpeEncoder {
     }
 };
 
+inline void seg_add(int32_t* tree, uint32_t tree_size, int32_t val) {
+    uint32_t i = tree_size + (uint32_t)(val - 1);
+    tree[i] = val;
+    while (i > 1u) {
+        i >>= 1;
+        int32_t l = tree[i << 1];
+        int32_t r = tree[(i << 1) | 1u];
+        tree[i] = (l >= r) ? l : r;
+    }
+}
+
+inline void seg_remove(int32_t* tree, uint32_t tree_size, int32_t val) {
+    uint32_t i = tree_size + (uint32_t)(val - 1);
+    tree[i] = 0;
+    while (i > 1u) {
+        i >>= 1;
+        int32_t l = tree[i << 1];
+        int32_t r = tree[(i << 1) | 1u];
+        tree[i] = (l >= r) ? l : r;
+    }
+}
+
+inline int32_t seg_search(const int32_t* tree, uint32_t tree_size, int32_t val) {
+    uint32_t i = 1u;
+    while (i < tree_size) {
+        i = (tree[i << 1] >= val) ? (i << 1) : ((i << 1) | 1u);
+    }
+    return tree[i];
+}
+
+int pack_bfd_impl(
+    PackScratch& s,
+    const int32_t* in_ids,
+    const void* in_offsets,
+    uint8_t offset_width,
+    uint32_t num_rows,
+    int32_t seq_length,
+    bool split_overflow,
+    int32_t* out_ids,
+    uint64_t out_ids_cap,
+    int64_t* out_input_offsets,
+    uint64_t out_bins_cap,
+    int32_t* out_seq_lengths,
+    uint64_t out_items_cap,
+    int32_t* out_seq_offsets,
+    uint32_t* out_num_bins,
+    uint64_t* out_total_tokens,
+    uint32_t* out_total_items
+) {
+    if (seq_length <= 0 || seq_length > (1 << 28)) return -1;
+    if (offset_width != 4u && offset_width != 8u) return -1;
+    if (!out_num_bins || !out_total_tokens || !out_total_items) return -1;
+    if (num_rows > 0u && !in_offsets) return -1;
+
+    s.frags.clear();
+    const int32_t* off32 = (offset_width == 4u) ? static_cast<const int32_t*>(in_offsets) : nullptr;
+    const int64_t* off64 = (offset_width == 8u) ? static_cast<const int64_t*>(in_offsets) : nullptr;
+    uint64_t total_tokens = 0;
+
+    for (uint32_t r = 0; r < num_rows; ++r) {
+        int64_t start = off32 ? (int64_t)off32[r] : off64[r];
+        int64_t end = off32 ? (int64_t)off32[r + 1u] : off64[r + 1u];
+        if (start < 0 || end < start || (end > start && !in_ids)) return -1;
+        int64_t len = end - start;
+        if (len == 0) continue;
+        if (!split_overflow) {
+            int32_t flen = (len > seq_length) ? seq_length : (int32_t)len;
+            if (!s.frags.push_back(PackFrag{start, flen})) return -1;
+            total_tokens += (uint64_t)flen;
+        } else {
+            int64_t pos = start;
+            while (pos < end) {
+                int64_t rem = end - pos;
+                int32_t flen = (rem > seq_length) ? seq_length : (int32_t)rem;
+                if (!s.frags.push_back(PackFrag{pos, flen})) return -1;
+                total_tokens += (uint64_t)flen;
+                pos += flen;
+            }
+        }
+    }
+
+    if (s.frags.len == 0u) {
+        if (out_input_offsets) out_input_offsets[0] = 0;
+        if (out_seq_offsets) out_seq_offsets[0] = 0;
+        *out_num_bins = 0u;
+        *out_total_tokens = 0u;
+        *out_total_items = 0u;
+        return 0;
+    }
+    if (s.frags.len > (size_t)INT32_MAX) return -1;
+    uint32_t num_frags = (uint32_t)s.frags.len;
+    if (total_tokens > out_ids_cap || (uint64_t)num_frags > out_items_cap) return -1;
+    if (!out_ids || !out_input_offsets || !out_seq_lengths || !out_seq_offsets) return -1;
+
+    // Stable descending counting sort by length: ties stay in ascending fragment order.
+    size_t count_len = (size_t)seq_length + 1u;
+    if (!s.counts.resize(count_len) || !s.sorted_idx.resize(num_frags)) return -1;
+    uint32_t* counts = s.counts.data;
+    std::memset(counts, 0, count_len * sizeof(uint32_t));
+    const PackFrag* frags = s.frags.data;
+    for (uint32_t i = 0; i < num_frags; ++i) ++counts[frags[i].len];
+    uint32_t acc = 0;
+    for (int32_t L = seq_length; L >= 1; --L) {
+        uint32_t c = counts[L];
+        counts[L] = acc;
+        acc += c;
+    }
+    uint32_t* sorted_idx = s.sorted_idx.data;
+    for (uint32_t i = 0; i < num_frags; ++i) sorted_idx[counts[frags[i].len]++] = i;
+
+    uint32_t tree_size = 1u;
+    while (tree_size < (uint32_t)seq_length) tree_size <<= 1;
+    if (!s.tree.resize((size_t)tree_size * 2u) ||
+        !s.space_head.resize((size_t)seq_length) ||
+        !s.space_tail.resize((size_t)seq_length) ||
+        !s.bin_next_in_space.resize(num_frags) ||
+        !s.bin_item_head.resize(num_frags) ||
+        !s.bin_item_tail.resize(num_frags) ||
+        !s.item_next.resize(num_frags)) {
+        return -1;
+    }
+    int32_t* tree = s.tree.data;
+    std::memset(tree, 0, (size_t)tree_size * 2u * sizeof(int32_t));
+    uint32_t* space_head = s.space_head.data;
+    uint32_t* space_tail = s.space_tail.data;
+    std::memset(space_head, 0xFF, (size_t)seq_length * sizeof(uint32_t));
+    std::memset(space_tail, 0xFF, (size_t)seq_length * sizeof(uint32_t));
+    uint32_t* bin_next = s.bin_next_in_space.data;
+    uint32_t* item_head = s.bin_item_head.data;
+    uint32_t* item_tail = s.bin_item_tail.data;
+    uint32_t* item_next = s.item_next.data;
+
+    seg_add(tree, tree_size, seq_length);
+    uint32_t num_bins = 0;
+
+    for (uint32_t k = 0; k < num_frags; ++k) {
+        uint32_t f = sorted_idx[k];
+        int32_t flen = frags[f].len;
+        int32_t space = seg_search(tree, tree_size, flen);
+        uint32_t b;
+        if (space < seq_length) {
+            b = space_head[space];
+            uint32_t nxt = bin_next[b];
+            space_head[space] = nxt;
+            if (nxt == UINT32_MAX) {
+                space_tail[space] = UINT32_MAX;
+                seg_remove(tree, tree_size, space);
+            }
+        } else {
+            b = num_bins++;
+            item_head[b] = UINT32_MAX;
+            item_tail[b] = UINT32_MAX;
+        }
+        item_next[f] = UINT32_MAX;
+        if (item_head[b] == UINT32_MAX) {
+            item_head[b] = f;
+        } else {
+            item_next[item_tail[b]] = f;
+        }
+        item_tail[b] = f;
+
+        int32_t rem = space - flen;
+        if (rem > 0) {
+            bin_next[b] = UINT32_MAX;
+            if (space_head[rem] == UINT32_MAX) {
+                space_head[rem] = b;
+                space_tail[rem] = b;
+                seg_add(tree, tree_size, rem);
+            } else {
+                bin_next[space_tail[rem]] = b;
+                space_tail[rem] = b;
+            }
+        }
+    }
+
+    if ((uint64_t)num_bins > out_bins_cap) return -1;
+    out_input_offsets[0] = 0;
+    out_seq_offsets[0] = 0;
+    int64_t tok_pos = 0;
+    int32_t item_pos = 0;
+    for (uint32_t b = 0; b < num_bins; ++b) {
+        for (uint32_t f = item_head[b]; f != UINT32_MAX; f = item_next[f]) {
+            const PackFrag& fr = frags[f];
+            std::memcpy(out_ids + tok_pos, in_ids + fr.start, (size_t)fr.len * sizeof(int32_t));
+            tok_pos += fr.len;
+            out_seq_lengths[item_pos++] = fr.len;
+        }
+        out_input_offsets[b + 1u] = tok_pos;
+        out_seq_offsets[b + 1u] = item_pos;
+    }
+
+    *out_num_bins = num_bins;
+    *out_total_tokens = (uint64_t)tok_pos;
+    *out_total_items = (uint32_t)item_pos;
+    return 0;
+}
+
 Buf<uint32_t> g_scan_offsets;
 
 template <uint32_t Mode>
@@ -1359,9 +1599,10 @@ void* halo_bpe_create(
     const uint32_t* added_offsets
 ) {
     if (!byte_token_ids) return nullptr;
-    BpeEncoder* enc = static_cast<BpeEncoder*>(std::calloc(1, sizeof(BpeEncoder)));
-    if (!enc) return nullptr;
-    if (!enc->init(
+    BpeTables* tables = static_cast<BpeTables*>(std::calloc(1, sizeof(BpeTables)));
+    if (!tables) return nullptr;
+    tables->refcount = 1u;
+    if (!tables->init(
             scanner_mode,
             has_nfc,
             ignore_merges,
@@ -1378,11 +1619,36 @@ void* halo_bpe_create(
             added_data,
             added_offsets
         )) {
+        tables->~BpeTables();
+        std::free(tables);
+        return nullptr;
+    }
+    BpeEncoder* enc = static_cast<BpeEncoder*>(std::calloc(1, sizeof(BpeEncoder)));
+    if (!enc) {
+        tables->release();
+        return nullptr;
+    }
+    if (!enc->init_state(tables)) {
         enc->~BpeEncoder();
         std::free(enc);
         return nullptr;
     }
     return enc;
+}
+
+void* halo_bpe_clone_state(void* handle) {
+    if (!handle) return nullptr;
+    BpeEncoder* base = static_cast<BpeEncoder*>(handle);
+    if (!base->tables) return nullptr;
+    BpeEncoder* clone = static_cast<BpeEncoder*>(std::calloc(1, sizeof(BpeEncoder)));
+    if (!clone) return nullptr;
+    base->tables->retain();
+    if (!clone->init_state(base->tables)) {
+        clone->~BpeEncoder();
+        std::free(clone);
+        return nullptr;
+    }
+    return clone;
 }
 
 void halo_bpe_destroy(void* handle) {
@@ -1481,6 +1747,70 @@ int halo_bpe_encode_arrow_batch(
     *out_num_kept_docs = kept;
     *out_num_fallbacks = n_fallbacks;
     return 0;
+}
+
+int halo_pack_bfd(
+    void* state_handle,
+    const int32_t* in_ids,
+    const void* in_offsets,
+    uint8_t offset_width,
+    uint32_t num_rows,
+    int32_t seq_length,
+    uint8_t split_overflow,
+    int32_t* out_ids,
+    uint64_t out_ids_cap,
+    int64_t* out_input_offsets,
+    uint64_t out_bins_cap,
+    int32_t* out_seq_lengths,
+    uint64_t out_items_cap,
+    int32_t* out_seq_offsets,
+    uint32_t* out_num_bins,
+    uint64_t* out_total_tokens,
+    uint32_t* out_total_items
+) {
+    if (split_overflow > 1u) return -1;
+    if (state_handle) {
+        BpeEncoder* enc = static_cast<BpeEncoder*>(state_handle);
+        return pack_bfd_impl(
+            enc->pack_scratch,
+            in_ids,
+            in_offsets,
+            offset_width,
+            num_rows,
+            seq_length,
+            split_overflow != 0u,
+            out_ids,
+            out_ids_cap,
+            out_input_offsets,
+            out_bins_cap,
+            out_seq_lengths,
+            out_items_cap,
+            out_seq_offsets,
+            out_num_bins,
+            out_total_tokens,
+            out_total_items
+        );
+    }
+    PackScratch scratch;
+    return pack_bfd_impl(
+        scratch,
+        in_ids,
+        in_offsets,
+        offset_width,
+        num_rows,
+        seq_length,
+        split_overflow != 0u,
+        out_ids,
+        out_ids_cap,
+        out_input_offsets,
+        out_bins_cap,
+        out_seq_lengths,
+        out_items_cap,
+        out_seq_offsets,
+        out_num_bins,
+        out_total_tokens,
+        out_total_items
+    );
 }
 
 int halo_bpe_scan_debug(
