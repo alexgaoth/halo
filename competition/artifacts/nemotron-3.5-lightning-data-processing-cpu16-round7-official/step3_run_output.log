@@ -1,26 +1,8 @@
 [compare] scratch root /tmp/track-root-ab (from --root)
 [compare] nemotron-3.5-lightning-data-processing-cpu16: 10 measured launches and 2 discarded warm-up launches, each a cold data-processing run over the whole sample on 16 pinned CPUs. A launch an earlier run of the same base, head and kit finished is read back.
-/usr/local/lib/python3.12/dist-packages/fla/utils/hardware.py:62: UserWarning: Triton is not supported on current platform, roll back to CPU.
-  _cpu_device_warning()
-{
- "repo": "HuggingFaceFW/fineweb-edu",
- "revision": "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9",
- "file": "sample/10BT/000_00000.parquet",
- "rows": 100000,
- "columns": [
-  "id",
-  "text"
- ],
- "file_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf",
- "text_sha256": "387c4828c71b4461d730216b73216f3bd748445a3dada02bd49e5a1d554933c5"
-}
 
-Fetching 7 files:   0%|          | 0/7 [00:00<?, ?it/s]Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
-
-Fetching 7 files:  14%|█▍        | 1/7 [00:00<00:03,  1.68it/s]
-Fetching 7 files:  29%|██▊       | 2/7 [00:00<00:02,  2.49it/s]
-Fetching 7 files: 100%|██████████| 7/7 [00:02<00:00,  2.69it/s]
-Fetching 7 files: 100%|██████████| 7/7 [00:02<00:00,  2.61it/s]
+Fetching 7 files:   0%|          | 0/7 [00:00<?, ?it/s]
+Fetching 7 files: 100%|██████████| 7/7 [00:00<00:00, 2254.14it/s]
 [compare] nemotron-3.5-lightning-data-processing-cpu16 whole sample head in /tmp/track-root-ab/results/nemotron-3.5-lightning-data-processing-cpu16/sample/warm-up-head
 [compare] nemotron-3.5-lightning-data-processing-cpu16 whole sample base in /tmp/track-root-ab/results/nemotron-3.5-lightning-data-processing-cpu16/sample/warm-up-base
 [compare] nemotron-3.5-lightning-data-processing-cpu16 whole sample base in /tmp/track-root-ab/results/nemotron-3.5-lightning-data-processing-cpu16/sample/base-1
@@ -33,9 +15,9 @@ Fetching 7 files: 100%|██████████| 7/7 [00:02<00:00,  2.61it
 [compare] nemotron-3.5-lightning-data-processing-cpu16 whole sample base in /tmp/track-root-ab/results/nemotron-3.5-lightning-data-processing-cpu16/sample/base-4
 [compare] nemotron-3.5-lightning-data-processing-cpu16 whole sample base in /tmp/track-root-ab/results/nemotron-3.5-lightning-data-processing-cpu16/sample/base-5
 [compare] nemotron-3.5-lightning-data-processing-cpu16 whole sample head in /tmp/track-root-ab/results/nemotron-3.5-lightning-data-processing-cpu16/sample/head-5
-nemotron-3.5-lightning-data-processing-cpu16: base f08583f65e4b, head 77e4a6098a5e
+nemotron-3.5-lightning-data-processing-cpu16: base f08583f65e4b, head fc9e2625a81b
 CPU only: 16 map workers on CPUs 0-15
 point                          base rows/s         head rows/s  speedup  checks
-whole sample                       4,147.8            31,338.1    7.555  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
-gain (geometric mean over 1 of 1 points): 7.555 (+655.5%, 1 points outside noise)
+whole sample                       4,105.3            46,210.7   11.256  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
+gain (geometric mean over 1 of 1 points): 11.256 (+1025.6%, 1 points outside noise)
 [compare] wrote /tmp/track-root-ab/results/nemotron-3.5-lightning-data-processing-cpu16/result.json
