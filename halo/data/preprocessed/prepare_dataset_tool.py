@@ -8,11 +8,16 @@ import multiprocessing
 import os
 import shutil
 import sys
+import threading
 from dataclasses import dataclass, field
 from multiprocessing.connection import Connection
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict, disable_progress_bar
+from datasets.arrow_writer import ArrowWriter
+from datasets.table import InMemoryTable
 from filelock import FileLock, Timeout
 from huggingface_hub import HfApi, upload_folder
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
@@ -22,12 +27,25 @@ from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.bpe.encoder import resolve_cached_encoder_key, warm_native_bpe_build
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
-from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
+from halo.data.pipeline.coordinated_map import (
+    FUSED_PACK_STRATEGIES,
+    dataset_num_proc_override,
+    ensure_cache_dir,
+    scratch_dataset_maps,
+    supports_native_fused_text_pack,
+)
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.preparation import preprocess_dataset
+from halo.data.preprocessed.preparation import preprocess_dataset, reject_unconsumed_image_columns
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
-from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
+from halo.data.sources.paths import (
+    EVAL_SPLIT_NAMES,
+    METADATA_FILE,
+    data_file_builder,
+    parse_dataset_destination,
+    parse_dataset_source,
+    parse_s3_uri,
+)
 from halo.data.sources.s3_client import S3Client
 from halo.data.tokenizer_memo import tokenizer_length, tokenizer_memo_scope
 from halo.data.vlm_render import apply_image_pixel_bounds
@@ -300,11 +318,109 @@ def _send_input_dataset(args: PrepareDatasetArguments, recv_conn: Connection, se
         send_conn.send(result)
 
 
-def _load_input_and_tokenizer(
-    args: PrepareDatasetArguments, config: PreprocessingConfig, *, use_native_bpe: bool
+def _find_direct_parquet_path(args: PrepareDatasetArguments, config: PreprocessingConfig) -> str | None:
+    """Local ``.parquet`` path eligible for direct PyArrow read overlapped with tokenizer setup, else ``None``."""
+    if not (
+        not config.is_vlm
+        and config.mode == "text"
+        and config.pack_sequences
+        and config.append_eos
+        and config.packing_strategy in FUSED_PACK_STRATEGIES
+        and config.tokenizer_backend != "gigatoken"
+        and args.test_size is None
+    ):
+        return None
+    source_type, _bucket, key = parse_dataset_source(args.input)
+    if source_type != "local" or data_file_builder(key) != "parquet" or not os.path.isfile(key):
+        return None
+    return key
+
+
+def _load_parquet_and_tokenizer(
+    args: PrepareDatasetArguments,
+    config: PreprocessingConfig,
+    local_path: str,
+    *,
+    use_native_bpe: bool,
+    input_scratch: str,
 ) -> tuple[DatasetDict, object]:
-    """The input dataset and the tokenizer or processor. The dataset loads in a forked child, because the tokenizer and
-    encoder setup hold the GIL; a memory-mapped ``DatasetDict`` crosses the pipe as its cache-file paths."""
+    """Read a local Parquet file on a worker thread overlapped with tokenizer and native-BPE setup. Native-BPE runs
+    stay in memory; unsupported tokenizers spill once to a single Arrow file so the forked fused path can mmap it."""
+    logger.info(f"Loading dataset from {args.input}")
+    logger.info(f"Loading dataset from local file: {local_path}")
+    # Check full Parquet schema before column projection so unconsumed image columns and missing fields fail loud.
+    schema = pq.ParquetFile(local_path).schema_arrow
+    schema_ds = DatasetDict({"train": Dataset(InMemoryTable(schema.empty_table()), fingerprint="schema")})
+    reject_unconsumed_image_columns(schema_ds, config)
+    require_declared_columns(schema_ds, config, args.input)
+
+    projected = list(
+        dict.fromkeys(
+            column
+            for knob in ("text_field", *TEMPLATE_COLUMN_KNOBS, "images_field")
+            if (column := getattr(config, knob))
+        )
+    )
+    reader_out: list[pa.Table | BaseException] = []
+
+    def _read_parquet() -> None:
+        try:
+            reader_out.append(pq.read_table(local_path, columns=projected))
+        except BaseException as exc:
+            reader_out.append(exc)
+
+    reader = threading.Thread(target=_read_parquet, name="halo-parquet-reader")
+    reader.start()
+    try:
+        tokenizer = load_tokenizer(config)
+        encoder_key = resolve_cached_encoder_key(tokenizer) if use_native_bpe else None
+    finally:
+        reader.join()
+    if isinstance(reader_out[0], BaseException):
+        raise reader_out[0]
+    table = reader_out[0]
+
+    stat = os.stat(local_path)
+    fingerprint = hashlib.md5(
+        f"{os.path.abspath(local_path)}:{stat.st_size}:{stat.st_mtime_ns}:{projected}".encode()
+    ).hexdigest()[:16]
+    train_ds = Dataset(InMemoryTable(table), fingerprint=fingerprint)
+    if not (
+        encoder_key is not None
+        and tokenizer.eos_token_id is not None
+        and supports_native_fused_text_pack(train_ds, config.text_field, config.packing_strategy)
+    ):
+        shutil.rmtree(input_scratch, ignore_errors=True)
+        os.makedirs(input_scratch, exist_ok=True)
+        arrow_path = os.path.join(input_scratch, "train.arrow")
+        with ArrowWriter(path=arrow_path) as writer:
+            writer.write_table(table)
+        train_ds = Dataset.from_file(arrow_path)
+
+    logger.info("No test split, using entire dataset as train")
+    dataset = DatasetDict({"train": train_ds})
+    for split, ds in dataset.items():
+        logger.info(f"  {split}: {len(ds)} examples")
+        if ds.column_names:
+            logger.info(f"    columns: {ds.column_names}")
+    return dataset, tokenizer
+
+
+def _load_input_and_tokenizer(
+    args: PrepareDatasetArguments,
+    config: PreprocessingConfig,
+    *,
+    use_native_bpe: bool,
+    input_scratch: str,
+) -> tuple[DatasetDict, object]:
+    """The input dataset and the tokenizer or processor. Eligible local Parquet bakes read directly into Arrow on a
+    thread (PyArrow releases the GIL); every other input loads in a forked child and crosses the pipe as mmap paths."""
+    local_parquet = _find_direct_parquet_path(args, config)
+    if local_parquet is not None:
+        return _load_parquet_and_tokenizer(
+            args, config, local_parquet, use_native_bpe=use_native_bpe, input_scratch=input_scratch
+        )
+
     ctx = multiprocessing.get_context("fork")
     recv_conn, send_conn = ctx.Pipe(duplex=False)
     child = ctx.Process(target=_send_input_dataset, args=(args, recv_conn, send_conn))
@@ -392,19 +508,25 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
         use_native_bpe = not config.is_vlm and config.mode == "text" and config.tokenizer_backend != "gigatoken"
-        with (
-            warm_native_bpe_build() if use_native_bpe else contextlib.nullcontext(),
-            tokenizer_memo_scope(),
-        ):
-            dataset, tokenizer_or_processor = _load_input_and_tokenizer(args, config, use_native_bpe=use_native_bpe)
-            require_declared_columns(dataset, config, args.input)
-            try:
-                bake(dataset, tokenizer_or_processor, config, staged, scratch)
-                if output_type == "local":
-                    publish_local_output(staged, destination)
-            except BaseException:
-                shutil.rmtree(staged, ignore_errors=True)
-                raise
+        input_scratch = f"{scratch}-input"
+        try:
+            with (
+                warm_native_bpe_build() if use_native_bpe else contextlib.nullcontext(),
+                tokenizer_memo_scope(),
+            ):
+                dataset, tokenizer_or_processor = _load_input_and_tokenizer(
+                    args, config, use_native_bpe=use_native_bpe, input_scratch=input_scratch
+                )
+                require_declared_columns(dataset, config, args.input)
+                try:
+                    bake(dataset, tokenizer_or_processor, config, staged, scratch)
+                    if output_type == "local":
+                        publish_local_output(staged, destination)
+                except BaseException:
+                    shutil.rmtree(staged, ignore_errors=True)
+                    raise
+        finally:
+            shutil.rmtree(input_scratch, ignore_errors=True)
         if output_type != "local":
             publish_remote_output(staged, output_type, output_key, args)
 
