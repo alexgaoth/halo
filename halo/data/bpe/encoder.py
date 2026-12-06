@@ -13,6 +13,7 @@ import logging
 import os
 import subprocess
 import tempfile
+import threading
 import time
 import unicodedata
 from collections.abc import Iterator
@@ -57,6 +58,10 @@ _MAX_SPECIAL_PROBES = 8
 _INT32_MAX = 0x7FFFFFFF
 _UINT32_MAX = 0xFFFFFFFF
 _FALLBACK_NFC = 2
+_PACK_STRATEGIES = frozenset({"bfd", "bfd_split"})
+_PACKED_SCHEMA = pa.schema(
+    [pa.field("input_ids", pa.list_(pa.int32())), pa.field("seq_lengths", pa.list_(pa.int32()))]
+)
 _PROBE_TEXTS: tuple[str, ...] = (
     "",
     "The quick brown fox jumps over the lazy dog. 12345",
@@ -207,6 +212,30 @@ def _configure_lib_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_uint8),
     ]
     lib.halo_bpe_scan_debug.restype = ctypes.c_int
+
+    lib.halo_bpe_clone_state.argtypes = [ctypes.c_void_p]
+    lib.halo_bpe_clone_state.restype = ctypes.c_void_p
+
+    lib.halo_pack_bfd.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_void_p,
+        ctypes.c_uint8,
+        ctypes.c_uint32,
+        ctypes.c_int32,
+        ctypes.c_uint8,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.halo_pack_bfd.restype = ctypes.c_int
     return lib
 
 
@@ -547,8 +576,120 @@ def _build_arrow_output_table(
     return pa.table({"input_ids": input_ids})
 
 
+def _pack_bfd_arrays(
+    lib: ctypes.CDLL,
+    ids: np.ndarray,
+    offsets: np.ndarray,
+    *,
+    seq_length: int,
+    strategy: str,
+    state_handle: int | None = None,
+) -> pa.Table:
+    """Pack token sequences described by ``(offsets, ids)`` with TRL-exact BFD into ``(input_ids, seq_lengths)``."""
+    if strategy not in _PACK_STRATEGIES:
+        raise ValueError(f"Native BFD packer supports only {sorted(_PACK_STRATEGIES)}, got {strategy!r}.")
+    if seq_length <= 0:
+        raise ValueError(f"seq_length must be positive, got {seq_length}.")
+    num_rows = len(offsets) - 1
+    if num_rows <= 0:
+        return _PACKED_SCHEMA.empty_table()
+    total_in_tokens = int(offsets[num_rows]) - int(offsets[0])
+    if total_in_tokens <= 0:
+        return _PACKED_SCHEMA.empty_table()
+
+    ids = np.ascontiguousarray(ids, dtype=np.int32)
+    if offsets.dtype == np.int32:
+        offset_width = 4
+        offsets = np.ascontiguousarray(offsets, dtype=np.int32)
+    else:
+        offset_width = 8
+        offsets = np.ascontiguousarray(offsets, dtype=np.int64)
+
+    split_overflow = 1 if strategy == "bfd_split" else 0
+    if split_overflow:
+        max_items = min(total_in_tokens, num_rows + total_in_tokens // seq_length)
+        max_tokens = total_in_tokens
+    else:
+        max_items = num_rows
+        max_tokens = min(total_in_tokens, num_rows * seq_length)
+
+    out_ids = np.empty(max_tokens, dtype=np.int32)
+    out_input_offsets = np.empty(max_items + 1, dtype=np.int64)
+    out_seq_lengths = np.empty(max_items, dtype=np.int32)
+    out_seq_offsets = np.empty(max_items + 1, dtype=np.int32)
+    out_num_bins = ctypes.c_uint32(0)
+    out_total_tokens = ctypes.c_uint64(0)
+    out_total_items = ctypes.c_uint32(0)
+
+    c_in_ids = ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if len(ids) > 0 else None
+    c_in_offsets = ctypes.c_void_p(offsets.ctypes.data)
+    c_out_ids = out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if max_tokens > 0 else None
+
+    rc = lib.halo_pack_bfd(
+        state_handle,
+        c_in_ids,
+        c_in_offsets,
+        offset_width,
+        num_rows,
+        seq_length,
+        split_overflow,
+        c_out_ids,
+        max_tokens,
+        out_input_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        max_items,
+        out_seq_lengths.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        max_items,
+        out_seq_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        ctypes.byref(out_num_bins),
+        ctypes.byref(out_total_tokens),
+        ctypes.byref(out_total_items),
+    )
+    if rc != 0:
+        raise RuntimeError(f"halo_pack_bfd failed with code {rc} (invalid arguments or out of memory).")
+
+    num_bins = out_num_bins.value
+    total_tokens = out_total_tokens.value
+    total_items = out_total_items.value
+    if num_bins == 0:
+        return _PACKED_SCHEMA.empty_table()
+
+    in_off = out_input_offsets[: num_bins + 1]
+    final_in_off = in_off.astype(np.int32) if total_tokens <= _INT32_MAX else in_off.copy()
+    in_list_cls = pa.ListArray if final_in_off.dtype == np.int32 else pa.LargeListArray
+    final_ids = out_ids[:total_tokens].copy() if total_tokens < len(out_ids) else out_ids
+    final_seq_off = out_seq_offsets[: num_bins + 1].copy() if num_bins + 1 < len(out_seq_offsets) else out_seq_offsets
+    final_seq_len = out_seq_lengths[:total_items].copy() if total_items < len(out_seq_lengths) else out_seq_lengths
+    return pa.table(
+        {
+            "input_ids": in_list_cls.from_arrays(pa.array(final_in_off), pa.array(final_ids)),
+            "seq_lengths": pa.ListArray.from_arrays(pa.array(final_seq_off), pa.array(final_seq_len)),
+        }
+    )
+
+
+def pack_bfd_table(
+    table: pa.Table, seq_length: int, strategy: str = "bfd", *, cache_dir: Path | None = None
+) -> pa.Table:
+    """Pack an Arrow table carrying ``input_ids`` with the native C++ TRL-exact BFD packer."""
+    if strategy not in _PACK_STRATEGIES:
+        raise ValueError(f"Native BFD packer supports only {sorted(_PACK_STRATEGIES)}, got {strategy!r}.")
+    if seq_length <= 0:
+        raise ValueError(f"seq_length must be positive, got {seq_length}.")
+    if table.num_rows == 0:
+        return _PACKED_SCHEMA.empty_table()
+    col = table.column("input_ids").combine_chunks()
+    if col.null_count > 0:
+        raise ValueError("pack_bfd_table does not accept null input_ids rows.")
+    if not (pa.types.is_list(col.type) or pa.types.is_large_list(col.type)):
+        raise TypeError(f"pack_bfd_table requires list or large_list input_ids, got {col.type}.")
+    offsets = col.offsets.to_numpy(zero_copy_only=False)
+    values = col.values.to_numpy(zero_copy_only=False)
+    lib = load_shared_library(cache_dir=cache_dir)
+    return _pack_bfd_arrays(lib, values, offsets, seq_length=seq_length, strategy=strategy)
+
+
 class Encoder:
-    """Native single-threaded byte-level BPE encoder with per-document fallback to HF ``encode_batch_fast``."""
+    """Native byte-level BPE encoder with shared read-only tables, per-thread worker state, and HF fallback."""
 
     def __init__(
         self,
@@ -570,6 +711,7 @@ class Encoder:
         self._backend = backend_tokenizer
         self._lib = lib
         self._handle: int | None = None
+        self._fallback_lock = threading.Lock()
         self.total_docs = 0
         self.fallback_docs = 0
 
@@ -618,7 +760,8 @@ class Encoder:
             raise RuntimeError("Encoder has been closed.")
 
         ids_arr, token_offsets, fallback_flags, n_fallbacks = self._encode_native_batch(texts, check_nfc=True)
-        self.total_docs += n_docs
+        with self._fallback_lock:
+            self.total_docs += n_docs
 
         if len(ids_arr) > 0:
             result = [ids_arr[token_offsets[i] : token_offsets[i + 1]].tolist() for i in range(n_docs)]
@@ -635,6 +778,19 @@ class Encoder:
 
         return result
 
+    @contextlib.contextmanager
+    def worker_state(self) -> Iterator[int]:
+        """Clone per-thread mutable encoder state sharing this encoder's immutable BPE tables."""
+        if self._handle is None:
+            raise RuntimeError("Encoder has been closed.")
+        state = self._lib.halo_bpe_clone_state(self._handle)
+        if not state:
+            raise RuntimeError("halo_bpe_clone_state failed to allocate per-thread BPE worker state.")
+        try:
+            yield state
+        finally:
+            self._lib.halo_bpe_destroy(state)
+
     def encode_arrow_batch(
         self,
         arr: pa.Array,
@@ -647,7 +803,74 @@ class Encoder:
     ) -> pa.Table:
         """Encode a non-null ``string`` or ``large_string`` Arrow array directly into a ``pa.Table`` of ``input_ids``
         (and ``attention_mask`` when requested), dropping empty strings and empty post-truncation rows."""
-        if self._handle is None:
+        offsets, ids, _kept, needs_shrink = self._encode_arrow_arrays(
+            arr,
+            truncate=truncate,
+            cap=cap,
+            add_eos=add_eos,
+            eos_id=eos_id,
+            handle=self._handle,
+        )
+        if needs_shrink:
+            total_tokens = int(offsets[-1])
+            offsets = offsets.astype(np.int32) if total_tokens <= _INT32_MAX else offsets.copy()
+            ids = ids[:total_tokens].copy() if total_tokens < len(ids) else ids
+        return _build_arrow_output_table(offsets, ids, include_attention_mask=include_attention_mask)
+
+    def encode_and_pack_arrow_block(
+        self,
+        arr: pa.Array,
+        *,
+        eos_id: int,
+        seq_length: int,
+        strategy: str,
+        expected_kept: int | None = None,
+        state_handle: int | None = None,
+    ) -> pa.Table:
+        """Encode a non-null Arrow string block with ``truncate=False, add_eos=True`` and pack it with C++ BFD."""
+        handle = self._handle if state_handle is None else state_handle
+        offsets, ids, kept, _ = self._encode_arrow_arrays(
+            arr,
+            truncate=False,
+            cap=0,
+            add_eos=True,
+            eos_id=eos_id,
+            handle=handle,
+        )
+        if expected_kept is not None and kept != expected_kept:
+            raise RuntimeError(
+                f"Native fused tokenize+pack block kept {kept} rows, expected {expected_kept} "
+                "from the parent's kept-row mask: pack batch boundaries would diverge."
+            )
+        return _pack_bfd_arrays(self._lib, ids, offsets, seq_length=seq_length, strategy=strategy, state_handle=handle)
+
+    def reset_stats(self) -> None:
+        """Reset document and fallback counters."""
+        with self._fallback_lock:
+            self.total_docs = 0
+            self.fallback_docs = 0
+
+    def close(self) -> None:
+        """Release the underlying native encoder handle."""
+        if self._handle is not None:
+            self._lib.halo_bpe_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    def _encode_arrow_arrays(
+        self,
+        arr: pa.Array,
+        *,
+        truncate: bool,
+        cap: int,
+        add_eos: bool,
+        eos_id: int | None,
+        handle: int | None,
+    ) -> tuple[np.ndarray, np.ndarray, int, bool]:
+        """Encode ``arr`` into ``(offsets, ids, kept, needs_shrink)`` using ``handle``."""
+        if handle is None:
             raise RuntimeError("Encoder has been closed.")
         if arr.null_count > 0:
             raise ValueError("encode_arrow_batch requires a non-null Arrow string array.")
@@ -671,12 +894,9 @@ class Encoder:
             offsets_buf = values_buf = None
             total_bytes = 0
         if total_bytes == 0:
-            self.total_docs += n_docs
-            return _build_arrow_output_table(
-                np.zeros(1, dtype=np.int32),
-                np.empty(0, dtype=np.int32),
-                include_attention_mask=include_attention_mask,
-            )
+            with self._fallback_lock:
+                self.total_docs += n_docs
+            return np.zeros(1, dtype=np.int32), np.empty(0, dtype=np.int32), 0, False
 
         if truncate:
             max_tokens = min(total_bytes, n_docs * cap) + (n_docs if add_eos else 0)
@@ -700,7 +920,7 @@ class Encoder:
         c_out_ids = out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if max_tokens > 0 else None
 
         rc = self._lib.halo_bpe_encode_arrow_batch(
-            self._handle,
+            handle,
             c_data,
             c_doc_offsets,
             offset_width,
@@ -727,18 +947,11 @@ class Encoder:
 
         kept = out_kept.value
         n_fallbacks = out_num_fallbacks.value
-        self.total_docs += n_docs
+        with self._fallback_lock:
+            self.total_docs += n_docs
 
         if n_fallbacks == 0:
-            total_tokens = int(out_offsets[kept])
-            off_slice = out_offsets[: kept + 1]
-            final_offsets = off_slice.astype(np.int32) if total_tokens <= _INT32_MAX else off_slice.copy()
-            final_ids = out_ids[:total_tokens].copy() if total_tokens < len(out_ids) else out_ids
-            return _build_arrow_output_table(
-                final_offsets,
-                final_ids,
-                include_attention_mask=include_attention_mask,
-            )
+            return out_offsets[: kept + 1], out_ids, kept, True
 
         spliced_offsets, spliced_ids = self._splice_fallbacks(
             arr,
@@ -752,29 +965,12 @@ class Encoder:
             cap=cap,
             add_eos=add_eos,
             eos_id=eos_id,
+            handle=handle,
         )
-        return _build_arrow_output_table(
-            spliced_offsets,
-            spliced_ids,
-            include_attention_mask=include_attention_mask,
-        )
-
-    def reset_stats(self) -> None:
-        """Reset document and fallback counters."""
-        self.total_docs = 0
-        self.fallback_docs = 0
-
-    def close(self) -> None:
-        """Release the underlying native encoder handle."""
-        if self._handle is not None:
-            self._lib.halo_bpe_destroy(self._handle)
-            self._handle = None
-
-    def __del__(self) -> None:
-        self.close()
+        return spliced_offsets, spliced_ids, len(spliced_offsets) - 1, False
 
     def _encode_native_batch(
-        self, texts: list[str], *, check_nfc: bool
+        self, texts: list[str], *, check_nfc: bool, handle: int | None = None
     ) -> tuple[np.ndarray, array.array, bytearray, int]:
         n_docs = len(texts)
         encoded_docs = [t.encode("utf-8", "surrogatepass") for t in texts]
@@ -797,7 +993,7 @@ class Encoder:
         c_fb_flags = (ctypes.c_uint8 * n_docs).from_buffer(fallback_flags)
 
         rc = self._lib.halo_bpe_encode_batch(
-            self._handle,
+            self._handle if handle is None else handle,
             c_data,
             c_doc_offsets,
             n_docs,
@@ -828,7 +1024,9 @@ class Encoder:
             ids_arr = np.empty(0, dtype=np.int32)
         return ids_arr, token_offsets, fallback_flags, out_num_fallbacks.value
 
-    def _resolve_fallback_docs(self, fb_texts: list[str], fb_reasons: list[int] | np.ndarray) -> list[np.ndarray]:
+    def _resolve_fallback_docs(
+        self, fb_texts: list[str], fb_reasons: list[int] | np.ndarray, *, handle: int | None = None
+    ) -> list[np.ndarray]:
         """Re-encode NFC-only fallbacks natively after Rust normalization, sending remaining docs to HF."""
         nfc_positions = [k for k, reason in enumerate(fb_reasons) if reason == _FALLBACK_NFC]
         hf_positions = [k for k, reason in enumerate(fb_reasons) if reason != _FALLBACK_NFC]
@@ -836,9 +1034,12 @@ class Encoder:
         empty = np.empty(0, dtype=np.int32)
         resolved: list[np.ndarray] = [empty] * len(fb_texts)
         if nfc_positions:
-            normalize_str = self._backend.normalizer.normalize_str
-            norm_texts = [normalize_str(fb_texts[k]) for k in nfc_positions]
-            norm_ids, norm_offsets, norm_fb_flags, _ = self._encode_native_batch(norm_texts, check_nfc=False)
+            with self._fallback_lock:
+                normalize_str = self._backend.normalizer.normalize_str
+                norm_texts = [normalize_str(fb_texts[k]) for k in nfc_positions]
+            norm_ids, norm_offsets, norm_fb_flags, _ = self._encode_native_batch(
+                norm_texts, check_nfc=False, handle=handle
+            )
             for j, k in enumerate(nfc_positions):
                 if norm_fb_flags[j]:
                     # Route the original raw text to HF so normalized/non-normalized added-token rules hold.
@@ -848,8 +1049,9 @@ class Encoder:
 
         if hf_positions:
             hf_texts = [fb_texts[k] for k in hf_positions]
-            hf_encodings = self._backend.encode_batch_fast(hf_texts, add_special_tokens=False)
-            self.fallback_docs += len(hf_positions)
+            with self._fallback_lock:
+                hf_encodings = self._backend.encode_batch_fast(hf_texts, add_special_tokens=False)
+                self.fallback_docs += len(hf_positions)
             for k, enc in zip(hf_positions, hf_encodings, strict=True):
                 resolved[k] = np.asarray(enc.ids, dtype=np.int32)
 
@@ -869,9 +1071,10 @@ class Encoder:
         cap: int,
         add_eos: bool,
         eos_id: int | None,
+        handle: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         fb_texts = [arr[int(idx)].as_py() for idx in fb_orig_indices]
-        resolved = self._resolve_fallback_docs(fb_texts, fb_reasons)
+        resolved = self._resolve_fallback_docs(fb_texts, fb_reasons, handle=handle)
 
         lengths = np.diff(native_offsets[: kept + 1])
         segments: list[np.ndarray] = []

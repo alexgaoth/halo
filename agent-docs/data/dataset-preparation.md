@@ -297,12 +297,15 @@ and every source column removed, `--mode text` cuts byte-balanced contiguous wor
 (`coordinated_map(balance_column=...)`) so skewed document lengths do not stall one worker.
 
 The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
-packs whole batches and the artifact holds the same rows at any worker count. On a disk-backed string split with
-multiple workers, `--mode text --pack_sequences` under `bfd` or `bfd_split` with EOS appended fuses tokenization and
-packing into one byte-balanced worker pool cut on 1000-kept-row boundaries (`tokenize_and_pack_text_dataset`), while
-`--no-append_eos`, `wrapped`, in-memory and single-worker runs take the two-step tokenize then `coordinated_pack` path.
-Packed rows store no `attention_mask` (the packing collator builds its own and drops it), so a packed full-sequence text
-artifact holds `input_ids` and `seq_lengths` alone, about 4 bytes per token.
+packs whole batches and the artifact holds the same rows at any worker count. Under `--mode text --pack_sequences`
+with `bfd` or `bfd_split` and EOS appended, `tokenize_and_pack_text_dataset` fuses tokenization and packing on
+byte-balanced cuts aligned to 1000-kept-row boundaries. When the native C++ BPE encoder applies, it runs in-process
+across up to `--num_proc` threads (no thread pool at 1) over shared read-only BPE tables with per-thread encoder state
+and a C++ port of TRL's `_pack_bfd`, returning one in-memory Arrow table without writing intermediate shards (disk-backed
+and in-memory splits alike). Other tokenizers on a disk-backed string split with multiple workers use a single forked
+worker pool, while `--no-append_eos`, `wrapped`, and non-native in-memory or single-worker runs take the two-step
+tokenize then `coordinated_pack` path. Packed rows store no `attention_mask` (the packing collator builds its own and
+drops it), so a packed full-sequence text artifact holds `input_ids` and `seq_lengths` alone, about 4 bytes per token.
 
 Hub and S3 `--overwrite` both delete the marker first and re-upload it after the payload, so an
 interrupted upload reads as raw (a loud failure) instead of as a silently truncated preprocessed
