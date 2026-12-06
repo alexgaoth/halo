@@ -2,7 +2,7 @@
 [compare] gpt-oss-20b-data-processing-cpu16: 10 measured launches and 2 discarded warm-up launches, each a cold data-processing run over the whole sample on 16 pinned CPUs. A launch an earlier run of the same base, head and kit finished is read back.
 
 Fetching 9 files:   0%|          | 0/9 [00:00<?, ?it/s]
-Fetching 9 files: 100%|██████████| 9/9 [00:00<00:00, 2130.05it/s]
+Fetching 9 files: 100%|██████████| 9/9 [00:00<00:00, 2985.27it/s]
 [compare] gpt-oss-20b-data-processing-cpu16 whole sample head in /tmp/track-root-ab/results/gpt-oss-20b-data-processing-cpu16/sample/warm-up-head
 [compare] gpt-oss-20b-data-processing-cpu16 whole sample base in /tmp/track-root-ab/results/gpt-oss-20b-data-processing-cpu16/sample/warm-up-base
 [compare] gpt-oss-20b-data-processing-cpu16 whole sample base in /tmp/track-root-ab/results/gpt-oss-20b-data-processing-cpu16/sample/base-1
@@ -15,9 +15,9 @@ Fetching 9 files: 100%|██████████| 9/9 [00:00<00:00, 2130.05
 [compare] gpt-oss-20b-data-processing-cpu16 whole sample base in /tmp/track-root-ab/results/gpt-oss-20b-data-processing-cpu16/sample/base-4
 [compare] gpt-oss-20b-data-processing-cpu16 whole sample base in /tmp/track-root-ab/results/gpt-oss-20b-data-processing-cpu16/sample/base-5
 [compare] gpt-oss-20b-data-processing-cpu16 whole sample head in /tmp/track-root-ab/results/gpt-oss-20b-data-processing-cpu16/sample/head-5
-gpt-oss-20b-data-processing-cpu16: base f08583f65e4b, head 77e4a6098a5e
+gpt-oss-20b-data-processing-cpu16: base f08583f65e4b, head fc9e2625a81b
 CPU only: 16 map workers on CPUs 0-15
 point                          base rows/s         head rows/s  speedup  checks
-whole sample                       3,472.7            24,437.9    7.037  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
-gain (geometric mean over 1 of 1 points): 7.037 (+603.7%, 1 points outside noise)
+whole sample                       3,283.2            35,524.0   10.820  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
+gain (geometric mean over 1 of 1 points): 10.820 (+982.0%, 1 points outside noise)
 [compare] wrote /tmp/track-root-ab/results/gpt-oss-20b-data-processing-cpu16/result.json
