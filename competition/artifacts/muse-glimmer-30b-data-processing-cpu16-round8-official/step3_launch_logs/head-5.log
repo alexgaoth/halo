@@ -1,5 +1,5 @@
-[INFO|configuration_utils.py:1035] 2026-12-06 04:32:26,855 >> loading configuration file /tmp/track-hf-head/hub/models--meta-models--Muse-Glimmer-30B/snapshots/1297fd7dfeac4598948a5d15886968435c81c2b7/config.json
-[INFO|configuration_utils.py:1109] 2026-12-06 04:32:26,860 >> Model config MuseGlimmerConfig {
+[INFO|configuration_utils.py:1035] 2026-12-09 02:33:15,532 >> loading configuration file /tmp/track-hf-head/hub/models--meta-models--Muse-Glimmer-30B/snapshots/1297fd7dfeac4598948a5d15886968435c81c2b7/config.json
+[INFO|configuration_utils.py:1109] 2026-12-09 02:33:15,538 >> Model config MuseGlimmerConfig {
   "architectures": [
     "MuseGlimmerForConditionalGeneration"
   ],
@@ -222,21 +222,21 @@
   }
 }
 
-2026-12-06 04:32:26,860 INFO ============================================================
-2026-12-06 04:32:26,860 INFO Dataset Preprocessing (Text SFT)
-2026-12-06 04:32:26,860 INFO ============================================================
-2026-12-06 04:32:26,860 INFO Input: /tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/head-1/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
-2026-12-06 04:32:26,860 INFO Output: /tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/head-1/output/prepared (type: local)
-2026-12-06 04:32:26,860 INFO Model: /tmp/track-hf-head/hub/models--meta-models--Muse-Glimmer-30B/snapshots/1297fd7dfeac4598948a5d15886968435c81c2b7
-2026-12-06 04:32:26,861 INFO Max length: 4096
-2026-12-06 04:32:26,861 INFO Pack sequences: True
-2026-12-06 04:32:26,861 INFO Num shards: 1
-2026-12-06 04:32:26,861 INFO ============================================================
-2026-12-06 04:32:26,868 INFO Loading dataset from /tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/head-1/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
-2026-12-06 04:32:26,868 INFO Loading dataset from local file: /tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/head-1/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
-2026-12-06 04:32:26,870 INFO Loading tokenizer from /tmp/track-hf-head/hub/models--meta-models--Muse-Glimmer-30B/snapshots/1297fd7dfeac4598948a5d15886968435c81c2b7
-[INFO|configuration_utils.py:1035] 2026-12-06 04:32:26,871 >> loading configuration file /tmp/track-hf-head/hub/models--meta-models--Muse-Glimmer-30B/snapshots/1297fd7dfeac4598948a5d15886968435c81c2b7/config.json
-[INFO|configuration_utils.py:1109] 2026-12-06 04:32:26,876 >> Model config MuseGlimmerConfig {
+2026-12-09 02:33:15,538 INFO ============================================================
+2026-12-09 02:33:15,538 INFO Dataset Preprocessing (Text SFT)
+2026-12-09 02:33:15,538 INFO ============================================================
+2026-12-09 02:33:15,539 INFO Input: /tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/head-5/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
+2026-12-09 02:33:15,539 INFO Output: /tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/head-5/output/prepared (type: local)
+2026-12-09 02:33:15,539 INFO Model: /tmp/track-hf-head/hub/models--meta-models--Muse-Glimmer-30B/snapshots/1297fd7dfeac4598948a5d15886968435c81c2b7
+2026-12-09 02:33:15,539 INFO Max length: 4096
+2026-12-09 02:33:15,539 INFO Pack sequences: True
+2026-12-09 02:33:15,539 INFO Num shards: 1
+2026-12-09 02:33:15,539 INFO ============================================================
+2026-12-09 02:33:15,553 INFO Loading dataset from /tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/head-5/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
+2026-12-09 02:33:15,553 INFO Loading dataset from local file: /tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/head-5/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
+2026-12-09 02:33:15,555 INFO Loading tokenizer from /tmp/track-hf-head/hub/models--meta-models--Muse-Glimmer-30B/snapshots/1297fd7dfeac4598948a5d15886968435c81c2b7
+[INFO|configuration_utils.py:1035] 2026-12-09 02:33:15,556 >> loading configuration file /tmp/track-hf-head/hub/models--meta-models--Muse-Glimmer-30B/snapshots/1297fd7dfeac4598948a5d15886968435c81c2b7/config.json
+[INFO|configuration_utils.py:1109] 2026-12-09 02:33:15,562 >> Model config MuseGlimmerConfig {
   "architectures": [
     "MuseGlimmerForConditionalGeneration"
   ],
@@ -459,38 +459,38 @@
   }
 }
 
-2026-12-06 04:32:28,603 INFO Tokenizer vocab size: 202048
-2026-12-06 04:32:28,604 INFO Pad token: <|finetune_right_pad|>
-2026-12-06 04:32:28,605 INFO EOS token: <|end_of_text|>
-2026-12-06 04:32:29,363 INFO Compiled native BPE shared library (overlapped; waited 0.00s).
-2026-12-06 04:32:29,413 INFO Using native BPE encoder for /tmp/track-hf-head/hub/models--meta-models--Muse-Glimmer-30B/snapshots/1297fd7dfeac4598948a5d15886968435c81c2b7 (ready in 0.62s).
-2026-12-06 04:32:29,414 INFO No test split, using entire dataset as train
-2026-12-06 04:32:29,414 INFO   train: 100000 examples
-2026-12-06 04:32:29,414 INFO     columns: ['text']
-2026-12-06 04:32:29,414 INFO Processing dataset into /tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/head-1/output/prepared.halo-staging
-2026-12-06 04:32:29,438 INFO Tokenizing and packing train split (100000 examples)...
-2026-12-06 04:32:29,520 INFO [map operation (tokenizing and packing train)] Main (rank 0)...
-2026-12-06 04:32:29,982 INFO [map operation (tokenizing and packing train)] Main (rank 0) completed
-2026-12-06 04:32:29,983 INFO Filtered out 0/100000 examples (0.0%) rejected during tokenization of 'train' (rows over max_length=4096)
+2026-12-09 02:33:17,875 INFO Tokenizer vocab size: 202048
+2026-12-09 02:33:17,876 INFO Pad token: <|finetune_right_pad|>
+2026-12-09 02:33:17,877 INFO EOS token: <|end_of_text|>
+2026-12-09 02:33:18,170 INFO Compiled native BPE shared library (overlapped; waited 0.00s).
+2026-12-09 02:33:18,316 INFO Using native BPE encoder for /tmp/track-hf-head/hub/models--meta-models--Muse-Glimmer-30B/snapshots/1297fd7dfeac4598948a5d15886968435c81c2b7 (ready in 0.15s).
+2026-12-09 02:33:18,317 INFO No test split, using entire dataset as train
+2026-12-09 02:33:18,317 INFO   train: 100000 examples
+2026-12-09 02:33:18,317 INFO     columns: ['text']
+2026-12-09 02:33:18,317 INFO Processing dataset into /tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/head-5/output/prepared.halo-staging
+2026-12-09 02:33:18,343 INFO Tokenizing and packing train split (100000 examples)...
+2026-12-09 02:33:18,444 INFO [map operation (tokenizing and packing train)] Main (rank 0)...
+2026-12-09 02:33:19,017 INFO [map operation (tokenizing and packing train)] Main (rank 0) completed
+2026-12-09 02:33:19,018 INFO Filtered out 0/100000 examples (0.0%) rejected during tokenization of 'train' (rows over max_length=4096)
 
 Saving the dataset (0/1 shards):   0%|          | 0/21713 [00:00<?, ? examples/s]
-Saving the dataset (0/1 shards):  88%|████████▊ | 19000/21713 [00:00<00:00, 170483.38 examples/s]
-Saving the dataset (1/1 shards): 100%|██████████| 21713/21713 [00:00<00:00, 170483.38 examples/s]
-Saving the dataset (1/1 shards): 100%|██████████| 21713/21713 [00:00<00:00, 171544.19 examples/s]
-2026-12-06 04:32:30,112 INFO Saved metadata to /tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/head-1/output/prepared.halo-staging/metadata.json
-2026-12-06 04:32:30,113 INFO ============================================================
-2026-12-06 04:32:30,113 INFO Preprocessing Complete
-2026-12-06 04:32:30,113 INFO ============================================================
-2026-12-06 04:32:30,113 INFO Train examples: 21713
-2026-12-06 04:32:30,113 INFO Test examples: 0
-2026-12-06 04:32:30,113 INFO Num shards: 1
-2026-12-06 04:32:30,113 INFO Packed: True
-2026-12-06 04:32:30,113 INFO ============================================================
-2026-12-06 04:32:30,113 INFO Saved to /tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/head-1/output/prepared
-2026-12-06 04:32:30,114 INFO Done!
-2026-12-06 04:32:31,102 INFO Loading tokenizer from /tmp/track-hf-head/hub/models--meta-models--Muse-Glimmer-30B/snapshots/1297fd7dfeac4598948a5d15886968435c81c2b7
-[INFO|configuration_utils.py:1035] 2026-12-06 04:32:31,103 >> loading configuration file /tmp/track-hf-head/hub/models--meta-models--Muse-Glimmer-30B/snapshots/1297fd7dfeac4598948a5d15886968435c81c2b7/config.json
-[INFO|configuration_utils.py:1109] 2026-12-06 04:32:31,107 >> Model config MuseGlimmerConfig {
+Saving the dataset (0/1 shards):  60%|█████▉    | 13000/21713 [00:00<00:00, 117409.08 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 21713/21713 [00:00<00:00, 117409.08 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 21713/21713 [00:00<00:00, 121698.72 examples/s]
+2026-12-09 02:33:19,200 INFO Saved metadata to /tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/head-5/output/prepared.halo-staging/metadata.json
+2026-12-09 02:33:19,201 INFO ============================================================
+2026-12-09 02:33:19,201 INFO Preprocessing Complete
+2026-12-09 02:33:19,201 INFO ============================================================
+2026-12-09 02:33:19,201 INFO Train examples: 21713
+2026-12-09 02:33:19,201 INFO Test examples: 0
+2026-12-09 02:33:19,201 INFO Num shards: 1
+2026-12-09 02:33:19,201 INFO Packed: True
+2026-12-09 02:33:19,201 INFO ============================================================
+2026-12-09 02:33:19,201 INFO Saved to /tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/head-5/output/prepared
+2026-12-09 02:33:19,201 INFO Done!
+2026-12-09 02:33:20,433 INFO Loading tokenizer from /tmp/track-hf-head/hub/models--meta-models--Muse-Glimmer-30B/snapshots/1297fd7dfeac4598948a5d15886968435c81c2b7
+[INFO|configuration_utils.py:1035] 2026-12-09 02:33:20,434 >> loading configuration file /tmp/track-hf-head/hub/models--meta-models--Muse-Glimmer-30B/snapshots/1297fd7dfeac4598948a5d15886968435c81c2b7/config.json
+[INFO|configuration_utils.py:1109] 2026-12-09 02:33:20,440 >> Model config MuseGlimmerConfig {
   "architectures": [
     "MuseGlimmerForConditionalGeneration"
   ],
@@ -713,7 +713,7 @@ Saving the dataset (1/1 shards): 100%|██████████| 21713/2171
   }
 }
 
-2026-12-06 04:32:32,239 INFO Tokenizer vocab size: 202048
-2026-12-06 04:32:32,239 INFO Pad token: <|finetune_right_pad|>
-2026-12-06 04:32:32,240 INFO EOS token: <|end_of_text|>
-[preparation] RESULT {"input_rows_per_second": 30358.227079538556, "content_sha256": "31a052ca37adf2422b670c8509ae50aa040d0d1109d2050bc57689f2ee1f77f8", "workers": 16}
+2026-12-09 02:33:22,171 INFO Tokenizer vocab size: 202048
+2026-12-09 02:33:22,171 INFO Pad token: <|finetune_right_pad|>
+2026-12-09 02:33:22,172 INFO EOS token: <|end_of_text|>
+[preparation] RESULT {"input_rows_per_second": 26997.840172786175, "content_sha256": "31a052ca37adf2422b670c8509ae50aa040d0d1109d2050bc57689f2ee1f77f8", "workers": 16}
