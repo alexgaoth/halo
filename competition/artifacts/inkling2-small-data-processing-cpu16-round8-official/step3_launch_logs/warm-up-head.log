@@ -1,5 +1,5 @@
-[INFO|configuration_utils.py:1035] 2026-12-06 04:32:39,671 >> loading configuration file /tmp/track-hf-head/hub/models--thinkingmachines--Inkling-2-Small/snapshots/885d78bfca61a7e9a498e33cfa7ad35850533b8c/config.json
-[INFO|configuration_utils.py:1109] 2026-12-06 04:32:39,675 >> Model config Inkling2Config {
+[INFO|configuration_utils.py:1035] 2026-12-09 02:02:30,616 >> loading configuration file /tmp/track-hf-head/hub/models--thinkingmachines--Inkling-2-Small/snapshots/885d78bfca61a7e9a498e33cfa7ad35850533b8c/config.json
+[INFO|configuration_utils.py:1109] 2026-12-09 02:02:30,620 >> Model config Inkling2Config {
   "architectures": [
     "Inkling2ForConditionalGeneration"
   ],
@@ -212,21 +212,21 @@
   }
 }
 
-2026-12-06 04:32:39,676 INFO ============================================================
-2026-12-06 04:32:39,676 INFO Dataset Preprocessing (Text SFT)
-2026-12-06 04:32:39,676 INFO ============================================================
-2026-12-06 04:32:39,676 INFO Input: /tmp/track-root-ab/results/inkling2-small-data-processing-cpu16/sample/head-3/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
-2026-12-06 04:32:39,676 INFO Output: /tmp/track-root-ab/results/inkling2-small-data-processing-cpu16/sample/head-3/output/prepared (type: local)
-2026-12-06 04:32:39,676 INFO Model: /tmp/track-hf-head/hub/models--thinkingmachines--Inkling-2-Small/snapshots/885d78bfca61a7e9a498e33cfa7ad35850533b8c
-2026-12-06 04:32:39,676 INFO Max length: 4096
-2026-12-06 04:32:39,676 INFO Pack sequences: True
-2026-12-06 04:32:39,676 INFO Num shards: 1
-2026-12-06 04:32:39,676 INFO ============================================================
-2026-12-06 04:32:39,684 INFO Loading dataset from /tmp/track-root-ab/results/inkling2-small-data-processing-cpu16/sample/head-3/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
-2026-12-06 04:32:39,684 INFO Loading dataset from local file: /tmp/track-root-ab/results/inkling2-small-data-processing-cpu16/sample/head-3/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
-2026-12-06 04:32:39,690 INFO Loading tokenizer from /tmp/track-hf-head/hub/models--thinkingmachines--Inkling-2-Small/snapshots/885d78bfca61a7e9a498e33cfa7ad35850533b8c
-[INFO|configuration_utils.py:1035] 2026-12-06 04:32:39,691 >> loading configuration file /tmp/track-hf-head/hub/models--thinkingmachines--Inkling-2-Small/snapshots/885d78bfca61a7e9a498e33cfa7ad35850533b8c/config.json
-[INFO|configuration_utils.py:1109] 2026-12-06 04:32:39,695 >> Model config Inkling2Config {
+2026-12-09 02:02:30,620 INFO ============================================================
+2026-12-09 02:02:30,620 INFO Dataset Preprocessing (Text SFT)
+2026-12-09 02:02:30,621 INFO ============================================================
+2026-12-09 02:02:30,621 INFO Input: /tmp/track-root-ab/results/inkling2-small-data-processing-cpu16/sample/warm-up-head/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
+2026-12-09 02:02:30,621 INFO Output: /tmp/track-root-ab/results/inkling2-small-data-processing-cpu16/sample/warm-up-head/output/prepared (type: local)
+2026-12-09 02:02:30,621 INFO Model: /tmp/track-hf-head/hub/models--thinkingmachines--Inkling-2-Small/snapshots/885d78bfca61a7e9a498e33cfa7ad35850533b8c
+2026-12-09 02:02:30,621 INFO Max length: 4096
+2026-12-09 02:02:30,621 INFO Pack sequences: True
+2026-12-09 02:02:30,621 INFO Num shards: 1
+2026-12-09 02:02:30,621 INFO ============================================================
+2026-12-09 02:02:30,635 INFO Loading dataset from /tmp/track-root-ab/results/inkling2-small-data-processing-cpu16/sample/warm-up-head/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
+2026-12-09 02:02:30,635 INFO Loading dataset from local file: /tmp/track-root-ab/results/inkling2-small-data-processing-cpu16/sample/warm-up-head/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
+2026-12-09 02:02:30,637 INFO Loading tokenizer from /tmp/track-hf-head/hub/models--thinkingmachines--Inkling-2-Small/snapshots/885d78bfca61a7e9a498e33cfa7ad35850533b8c
+[INFO|configuration_utils.py:1035] 2026-12-09 02:02:30,639 >> loading configuration file /tmp/track-hf-head/hub/models--thinkingmachines--Inkling-2-Small/snapshots/885d78bfca61a7e9a498e33cfa7ad35850533b8c/config.json
+[INFO|configuration_utils.py:1109] 2026-12-09 02:02:30,642 >> Model config Inkling2Config {
   "architectures": [
     "Inkling2ForConditionalGeneration"
   ],
@@ -439,38 +439,38 @@
   }
 }
 
-2026-12-06 04:32:40,654 INFO Tokenizer vocab size: 200058
-2026-12-06 04:32:40,655 INFO Pad token: <|endoftext|>
-2026-12-06 04:32:40,656 INFO EOS token: <|content_model_end_sampling|>
-2026-12-06 04:32:41,368 INFO Compiled native BPE shared library (overlapped; waited 0.00s).
-2026-12-06 04:32:41,410 INFO Using native BPE encoder for /tmp/track-hf-head/hub/models--thinkingmachines--Inkling-2-Small/snapshots/885d78bfca61a7e9a498e33cfa7ad35850533b8c (ready in 0.59s).
-2026-12-06 04:32:41,411 INFO No test split, using entire dataset as train
-2026-12-06 04:32:41,411 INFO   train: 100000 examples
-2026-12-06 04:32:41,411 INFO     columns: ['text']
-2026-12-06 04:32:41,411 INFO Processing dataset into /tmp/track-root-ab/results/inkling2-small-data-processing-cpu16/sample/head-3/output/prepared.halo-staging
-2026-12-06 04:32:41,432 INFO Tokenizing and packing train split (100000 examples)...
-2026-12-06 04:32:41,516 INFO [map operation (tokenizing and packing train)] Main (rank 0)...
-2026-12-06 04:32:42,035 INFO [map operation (tokenizing and packing train)] Main (rank 0) completed
-2026-12-06 04:32:42,036 INFO Filtered out 0/100000 examples (0.0%) rejected during tokenization of 'train' (rows over max_length=4096)
+2026-12-09 02:02:31,650 INFO Tokenizer vocab size: 200058
+2026-12-09 02:02:31,651 INFO Pad token: <|endoftext|>
+2026-12-09 02:02:31,652 INFO EOS token: <|content_model_end_sampling|>
+2026-12-09 02:02:31,932 INFO Compiled native BPE shared library (overlapped; waited 0.05s).
+2026-12-09 02:02:32,041 INFO Using native BPE encoder for /tmp/track-hf-head/hub/models--thinkingmachines--Inkling-2-Small/snapshots/885d78bfca61a7e9a498e33cfa7ad35850533b8c (ready in 0.17s).
+2026-12-09 02:02:32,042 INFO No test split, using entire dataset as train
+2026-12-09 02:02:32,042 INFO   train: 100000 examples
+2026-12-09 02:02:32,042 INFO     columns: ['text']
+2026-12-09 02:02:32,042 INFO Processing dataset into /tmp/track-root-ab/results/inkling2-small-data-processing-cpu16/sample/warm-up-head/output/prepared.halo-staging
+2026-12-09 02:02:32,060 INFO Tokenizing and packing train split (100000 examples)...
+2026-12-09 02:02:32,136 INFO [map operation (tokenizing and packing train)] Main (rank 0)...
+2026-12-09 02:02:32,714 INFO [map operation (tokenizing and packing train)] Main (rank 0) completed
+2026-12-09 02:02:32,715 INFO Filtered out 0/100000 examples (0.0%) rejected during tokenization of 'train' (rows over max_length=4096)
 
 Saving the dataset (0/1 shards):   0%|          | 0/23469 [00:00<?, ? examples/s]
-Saving the dataset (0/1 shards):  81%|████████  | 19000/23469 [00:00<00:00, 172833.45 examples/s]
-Saving the dataset (1/1 shards): 100%|██████████| 23469/23469 [00:00<00:00, 172833.45 examples/s]
-Saving the dataset (1/1 shards): 100%|██████████| 23469/23469 [00:00<00:00, 176223.44 examples/s]
-2026-12-06 04:32:42,173 INFO Saved metadata to /tmp/track-root-ab/results/inkling2-small-data-processing-cpu16/sample/head-3/output/prepared.halo-staging/metadata.json
-2026-12-06 04:32:42,173 INFO ============================================================
-2026-12-06 04:32:42,173 INFO Preprocessing Complete
-2026-12-06 04:32:42,173 INFO ============================================================
-2026-12-06 04:32:42,173 INFO Train examples: 23469
-2026-12-06 04:32:42,173 INFO Test examples: 0
-2026-12-06 04:32:42,174 INFO Num shards: 1
-2026-12-06 04:32:42,174 INFO Packed: True
-2026-12-06 04:32:42,174 INFO ============================================================
-2026-12-06 04:32:42,174 INFO Saved to /tmp/track-root-ab/results/inkling2-small-data-processing-cpu16/sample/head-3/output/prepared
-2026-12-06 04:32:42,174 INFO Done!
-2026-12-06 04:32:43,524 INFO Loading tokenizer from /tmp/track-hf-head/hub/models--thinkingmachines--Inkling-2-Small/snapshots/885d78bfca61a7e9a498e33cfa7ad35850533b8c
-[INFO|configuration_utils.py:1035] 2026-12-06 04:32:43,524 >> loading configuration file /tmp/track-hf-head/hub/models--thinkingmachines--Inkling-2-Small/snapshots/885d78bfca61a7e9a498e33cfa7ad35850533b8c/config.json
-[INFO|configuration_utils.py:1109] 2026-12-06 04:32:43,528 >> Model config Inkling2Config {
+Saving the dataset (0/1 shards):  72%|███████▏  | 17000/23469 [00:00<00:00, 161919.07 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 23469/23469 [00:00<00:00, 161919.07 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 23469/23469 [00:00<00:00, 163951.72 examples/s]
+2026-12-09 02:02:32,862 INFO Saved metadata to /tmp/track-root-ab/results/inkling2-small-data-processing-cpu16/sample/warm-up-head/output/prepared.halo-staging/metadata.json
+2026-12-09 02:02:32,863 INFO ============================================================
+2026-12-09 02:02:32,863 INFO Preprocessing Complete
+2026-12-09 02:02:32,863 INFO ============================================================
+2026-12-09 02:02:32,863 INFO Train examples: 23469
+2026-12-09 02:02:32,863 INFO Test examples: 0
+2026-12-09 02:02:32,863 INFO Num shards: 1
+2026-12-09 02:02:32,863 INFO Packed: True
+2026-12-09 02:02:32,863 INFO ============================================================
+2026-12-09 02:02:32,863 INFO Saved to /tmp/track-root-ab/results/inkling2-small-data-processing-cpu16/sample/warm-up-head/output/prepared
+2026-12-09 02:02:32,863 INFO Done!
+2026-12-09 02:02:34,060 INFO Loading tokenizer from /tmp/track-hf-head/hub/models--thinkingmachines--Inkling-2-Small/snapshots/885d78bfca61a7e9a498e33cfa7ad35850533b8c
+[INFO|configuration_utils.py:1035] 2026-12-09 02:02:34,061 >> loading configuration file /tmp/track-hf-head/hub/models--thinkingmachines--Inkling-2-Small/snapshots/885d78bfca61a7e9a498e33cfa7ad35850533b8c/config.json
+[INFO|configuration_utils.py:1109] 2026-12-09 02:02:34,064 >> Model config Inkling2Config {
   "architectures": [
     "Inkling2ForConditionalGeneration"
   ],
@@ -683,7 +683,7 @@ Saving the dataset (1/1 shards): 100%|██████████| 23469/2346
   }
 }
 
-2026-12-06 04:32:44,292 INFO Tokenizer vocab size: 200058
-2026-12-06 04:32:44,292 INFO Pad token: <|endoftext|>
-2026-12-06 04:32:44,293 INFO EOS token: <|content_model_end_sampling|>
-[preparation] RESULT {"input_rows_per_second": 39416.63381947182, "content_sha256": "c7415b4f7c9a5ecfc5215eed725aad72e4471a30d70e7b981e797b413b9676ed", "workers": 16}
+2026-12-09 02:02:34,969 INFO Tokenizer vocab size: 200058
+2026-12-09 02:02:34,969 INFO Pad token: <|endoftext|>
+2026-12-09 02:02:34,970 INFO EOS token: <|content_model_end_sampling|>
+[preparation] RESULT {"input_rows_per_second": 43687.1996505024, "content_sha256": "c7415b4f7c9a5ecfc5215eed725aad72e4471a30d70e7b981e797b413b9676ed", "workers": 16}
