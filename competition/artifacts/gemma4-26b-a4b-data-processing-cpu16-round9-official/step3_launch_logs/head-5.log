@@ -1,5 +1,5 @@
-[INFO|configuration_utils.py:1035] 2026-12-05 09:39:21,764 >> loading configuration file /tmp/track-hf-head/hub/models--google--gemma-4-26B-A4B-it/snapshots/4d7ae4984b7db7de8f8457170b3f1a419ee76d52/config.json
-[INFO|configuration_utils.py:1109] 2026-12-05 09:39:21,770 >> Model config Gemma4Config {
+[INFO|configuration_utils.py:1035] 2026-12-09 06:16:57,111 >> loading configuration file /tmp/track-hf-head/hub/models--google--gemma-4-26B-A4B-it/snapshots/4d7ae4984b7db7de8f8457170b3f1a419ee76d52/config.json
+[INFO|configuration_utils.py:1109] 2026-12-09 06:16:57,117 >> Model config Gemma4Config {
   "architectures": [
     "Gemma4ForConditionalGeneration"
   ],
@@ -150,21 +150,21 @@
   "vision_soft_tokens_per_image": 280
 }
 
-2026-12-05 09:39:21,770 INFO ============================================================
-2026-12-05 09:39:21,770 INFO Dataset Preprocessing (Text SFT)
-2026-12-05 09:39:21,770 INFO ============================================================
-2026-12-05 09:39:21,770 INFO Input: /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-1/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
-2026-12-05 09:39:21,770 INFO Output: /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-1/output/prepared (type: local)
-2026-12-05 09:39:21,770 INFO Model: /tmp/track-hf-head/hub/models--google--gemma-4-26B-A4B-it/snapshots/4d7ae4984b7db7de8f8457170b3f1a419ee76d52
-2026-12-05 09:39:21,770 INFO Max length: 4096
-2026-12-05 09:39:21,770 INFO Pack sequences: True
-2026-12-05 09:39:21,770 INFO Num shards: 1
-2026-12-05 09:39:21,770 INFO ============================================================
-2026-12-05 09:39:21,825 INFO Loading tokenizer from /tmp/track-hf-head/hub/models--google--gemma-4-26B-A4B-it/snapshots/4d7ae4984b7db7de8f8457170b3f1a419ee76d52
-[INFO|configuration_utils.py:1035] 2026-12-05 09:39:21,834 >> loading configuration file /tmp/track-hf-head/hub/models--google--gemma-4-26B-A4B-it/snapshots/4d7ae4984b7db7de8f8457170b3f1a419ee76d52/config.json
-2026-12-05 09:39:21,842 INFO Loading dataset from /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-1/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
-2026-12-05 09:39:21,844 INFO Loading dataset from local file: /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-1/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
-[INFO|configuration_utils.py:1109] 2026-12-05 09:39:21,852 >> Model config Gemma4Config {
+2026-12-09 06:16:57,117 INFO ============================================================
+2026-12-09 06:16:57,117 INFO Dataset Preprocessing (Text SFT)
+2026-12-09 06:16:57,117 INFO ============================================================
+2026-12-09 06:16:57,117 INFO Input: /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-5/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
+2026-12-09 06:16:57,117 INFO Output: /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-5/output/prepared (type: local)
+2026-12-09 06:16:57,117 INFO Model: /tmp/track-hf-head/hub/models--google--gemma-4-26B-A4B-it/snapshots/4d7ae4984b7db7de8f8457170b3f1a419ee76d52
+2026-12-09 06:16:57,117 INFO Max length: 4096
+2026-12-09 06:16:57,118 INFO Pack sequences: True
+2026-12-09 06:16:57,118 INFO Num shards: 1
+2026-12-09 06:16:57,118 INFO ============================================================
+2026-12-09 06:16:57,131 INFO Loading dataset from /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-5/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
+2026-12-09 06:16:57,131 INFO Loading dataset from local file: /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-5/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
+2026-12-09 06:16:57,133 INFO Loading tokenizer from /tmp/track-hf-head/hub/models--google--gemma-4-26B-A4B-it/snapshots/4d7ae4984b7db7de8f8457170b3f1a419ee76d52
+[INFO|configuration_utils.py:1035] 2026-12-09 06:16:57,134 >> loading configuration file /tmp/track-hf-head/hub/models--google--gemma-4-26B-A4B-it/snapshots/4d7ae4984b7db7de8f8457170b3f1a419ee76d52/config.json
+[INFO|configuration_utils.py:1109] 2026-12-09 06:16:57,140 >> Model config Gemma4Config {
   "architectures": [
     "Gemma4ForConditionalGeneration"
   ],
@@ -315,46 +315,38 @@
   "vision_soft_tokens_per_image": 280
 }
 
-2026-12-05 09:39:23,102 INFO   train: 100000 examples
-2026-12-05 09:39:23,102 INFO     columns: ['id', 'text']
-2026-12-05 09:39:23,933 INFO Tokenizer vocab size: 262144
-2026-12-05 09:39:23,933 INFO Pad token: <pad>
-2026-12-05 09:39:23,933 INFO EOS token: <eos>
-2026-12-05 09:39:24,421 INFO Processing dataset into /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-1/output/prepared.halo-staging
-2026-12-05 09:39:24,421 INFO Tokenizing and packing train split (100000 examples)...
-2026-12-05 09:39:24,779 INFO [map operation (tokenizing and packing train)] Main (rank 0)...
-
-tokenizing and packing train (num_proc=16):   0%|          | 0/16 [00:00<?, ? examples/s]
-tokenizing and packing train (num_proc=16):   6%|▋         | 1/16 [00:08<02:04,  8.27s/ examples]
-tokenizing and packing train (num_proc=16):  19%|█▉        | 3/16 [00:08<00:30,  2.36s/ examples]
-tokenizing and packing train (num_proc=16):  31%|███▏      | 5/16 [00:09<00:13,  1.19s/ examples]
-tokenizing and packing train (num_proc=16):  44%|████▍     | 7/16 [00:09<00:06,  1.42 examples/s]
-tokenizing and packing train (num_proc=16):  69%|██████▉   | 11/16 [00:09<00:01,  2.72 examples/s]
-tokenizing and packing train (num_proc=16):  81%|████████▏ | 13/16 [00:09<00:00,  3.08 examples/s]
-tokenizing and packing train (num_proc=16):  88%|████████▊ | 14/16 [00:10<00:00,  3.09 examples/s]
-tokenizing and packing train (num_proc=16):  94%|█████████▍| 15/16 [00:10<00:00,  3.51 examples/s]
-tokenizing and packing train (num_proc=16): 100%|██████████| 16/16 [00:10<00:00,  1.50 examples/s]
-2026-12-05 09:39:35,441 INFO [map operation (tokenizing and packing train)] Main (rank 0) completed
-2026-12-05 09:39:35,445 INFO Filtered out 0/100000 examples (0.0%) rejected during tokenization of 'train' (rows over max_length=4096)
+2026-12-09 06:16:59,205 INFO Tokenizer vocab size: 262144
+2026-12-09 06:16:59,206 INFO Pad token: <pad>
+2026-12-09 06:16:59,206 INFO EOS token: <eos>
+2026-12-09 06:16:59,443 INFO Compiled native BPE shared library (overlapped; waited 0.00s).
+2026-12-09 06:16:59,561 INFO Using native BPE encoder for /tmp/track-hf-head/hub/models--google--gemma-4-26B-A4B-it/snapshots/4d7ae4984b7db7de8f8457170b3f1a419ee76d52 (ready in 0.12s).
+2026-12-09 06:16:59,562 INFO No test split, using entire dataset as train
+2026-12-09 06:16:59,562 INFO   train: 100000 examples
+2026-12-09 06:16:59,562 INFO     columns: ['text']
+2026-12-09 06:16:59,562 INFO Processing dataset into /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-5/output/prepared.halo-staging
+2026-12-09 06:16:59,562 INFO Tokenizing and packing train split (100000 examples)...
+2026-12-09 06:16:59,636 INFO [map operation (tokenizing and packing train)] Main (rank 0)...
+2026-12-09 06:17:00,328 INFO [map operation (tokenizing and packing train)] Main (rank 0) completed
+2026-12-09 06:17:00,329 INFO Filtered out 0/100000 examples (0.0%) rejected during tokenization of 'train' (rows over max_length=4096)
 
 Saving the dataset (0/1 shards):   0%|          | 0/22159 [00:00<?, ? examples/s]
-Saving the dataset (0/1 shards):  63%|██████▎   | 14000/22159 [00:00<00:00, 129304.45 examples/s]
-Saving the dataset (1/1 shards): 100%|██████████| 22159/22159 [00:00<00:00, 129304.45 examples/s]
-Saving the dataset (1/1 shards): 100%|██████████| 22159/22159 [00:00<00:00, 138432.20 examples/s]
-2026-12-05 09:39:35,612 INFO Saved metadata to /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-1/output/prepared.halo-staging/metadata.json
-2026-12-05 09:39:35,613 INFO ============================================================
-2026-12-05 09:39:35,622 INFO Preprocessing Complete
-2026-12-05 09:39:35,622 INFO ============================================================
-2026-12-05 09:39:35,622 INFO Train examples: 22159
-2026-12-05 09:39:35,622 INFO Test examples: 0
-2026-12-05 09:39:35,622 INFO Num shards: 1
-2026-12-05 09:39:35,622 INFO Packed: True
-2026-12-05 09:39:35,622 INFO ============================================================
-2026-12-05 09:39:35,622 INFO Saved to /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-1/output/prepared
-2026-12-05 09:39:35,623 INFO Done!
-2026-12-05 09:39:36,848 INFO Loading tokenizer from /tmp/track-hf-head/hub/models--google--gemma-4-26B-A4B-it/snapshots/4d7ae4984b7db7de8f8457170b3f1a419ee76d52
-[INFO|configuration_utils.py:1035] 2026-12-05 09:39:36,850 >> loading configuration file /tmp/track-hf-head/hub/models--google--gemma-4-26B-A4B-it/snapshots/4d7ae4984b7db7de8f8457170b3f1a419ee76d52/config.json
-[INFO|configuration_utils.py:1109] 2026-12-05 09:39:36,858 >> Model config Gemma4Config {
+Saving the dataset (0/1 shards):  59%|█████▊    | 13000/22159 [00:00<00:00, 118966.32 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 22159/22159 [00:00<00:00, 118966.32 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 22159/22159 [00:00<00:00, 123491.04 examples/s]
+2026-12-09 06:17:00,511 INFO Saved metadata to /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-5/output/prepared.halo-staging/metadata.json
+2026-12-09 06:17:00,512 INFO ============================================================
+2026-12-09 06:17:00,512 INFO Preprocessing Complete
+2026-12-09 06:17:00,512 INFO ============================================================
+2026-12-09 06:17:00,512 INFO Train examples: 22159
+2026-12-09 06:17:00,512 INFO Test examples: 0
+2026-12-09 06:17:00,512 INFO Num shards: 1
+2026-12-09 06:17:00,512 INFO Packed: True
+2026-12-09 06:17:00,512 INFO ============================================================
+2026-12-09 06:17:00,512 INFO Saved to /tmp/track-root-ab/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-5/output/prepared
+2026-12-09 06:17:00,513 INFO Done!
+2026-12-09 06:17:01,802 INFO Loading tokenizer from /tmp/track-hf-head/hub/models--google--gemma-4-26B-A4B-it/snapshots/4d7ae4984b7db7de8f8457170b3f1a419ee76d52
+[INFO|configuration_utils.py:1035] 2026-12-09 06:17:01,802 >> loading configuration file /tmp/track-hf-head/hub/models--google--gemma-4-26B-A4B-it/snapshots/4d7ae4984b7db7de8f8457170b3f1a419ee76d52/config.json
+[INFO|configuration_utils.py:1109] 2026-12-09 06:17:01,808 >> Model config Gemma4Config {
   "architectures": [
     "Gemma4ForConditionalGeneration"
   ],
@@ -505,7 +497,7 @@ Saving the dataset (1/1 shards): 100%|██████████| 22159/2215
   "vision_soft_tokens_per_image": 280
 }
 
-2026-12-05 09:39:38,651 INFO Tokenizer vocab size: 262144
-2026-12-05 09:39:38,651 INFO Pad token: <pad>
-2026-12-05 09:39:38,651 INFO EOS token: <eos>
-[preparation] RESULT {"input_rows_per_second": 7138.268256121065, "content_sha256": "b0ebb908198d2f6adfd457dad5ddea531130a3932ddb2b9842c0b58758bcd2a1", "workers": 16}
+2026-12-09 06:17:03,537 INFO Tokenizer vocab size: 262144
+2026-12-09 06:17:03,537 INFO Pad token: <pad>
+2026-12-09 06:17:03,537 INFO EOS token: <eos>
+[preparation] RESULT {"input_rows_per_second": 28401.022436807725, "content_sha256": "b0ebb908198d2f6adfd457dad5ddea531130a3932ddb2b9842c0b58758bcd2a1", "workers": 16}

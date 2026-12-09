@@ -1,8 +1,8 @@
 {
   "status": "ok",
   "row_id": "gemma4-26b-a4b-data-processing-cpu16",
-  "container_id": "ta-01M92RPVZ0CH929MX820MPAJBR",
-  "setup_wall_s": 5.26,
+  "container_id": "ta-01M9CPCVPBBWKQGS0X21TJ8JMR",
+  "setup_wall_s": 6.32,
   "checkout_base": {
     "repo_dir": "/tmp/track-base",
     "requested_sha": "f08583f65e4bb927f0f3d61d6d16daaa01ef7824",
@@ -24,8 +24,8 @@
   },
   "checkout_head": {
     "repo_dir": "/tmp/track-head",
-    "requested_sha": "77e4a6098a5ed917f7e7daf1c34974304d770ff7",
-    "resolved_sha": "77e4a6098a5ed917f7e7daf1c34974304d770ff7",
+    "requested_sha": "2657507b7ae3fbd44b6fa8707da74da3b7fecd39",
+    "resolved_sha": "2657507b7ae3fbd44b6fa8707da74da3b7fecd39",
     "git_status_porcelain": "",
     "git_status_empty": true,
     "symlinks": {
@@ -109,7 +109,7 @@
   "cgroup_v2_cpu_stat_exists": false,
   "cgroup_v2_cpu_stat_path": null,
   "all_cpu_stat_paths": [],
-  "proc_self_cgroup": "7:pids:/ta-01M92RPVZ0CH929MX820MPAJBR\n6:memory:/ta-01M92RPVZ0CH929MX820MPAJBR\n5:job:/ta-01M92RPVZ0CH929MX820MPAJBR\n4:devices:/ta-01M92RPVZ0CH929MX820MPAJBR\n3:cpuset:/ta-01M92RPVZ0CH929MX820MPAJBR\n2:cpuacct:/ta-01M92RPVZ0CH929MX820MPAJBR\n1:cpu:/ta-01M92RPVZ0CH929MX820MPAJBR\n",
+  "proc_self_cgroup": "7:pids:/ta-01M9CPCVPBBWKQGS0X21TJ8JMR\n6:memory:/ta-01M9CPCVPBBWKQGS0X21TJ8JMR\n5:job:/ta-01M9CPCVPBBWKQGS0X21TJ8JMR\n4:devices:/ta-01M9CPCVPBBWKQGS0X21TJ8JMR\n3:cpuset:/ta-01M9CPCVPBBWKQGS0X21TJ8JMR\n2:cpuacct:/ta-01M9CPCVPBBWKQGS0X21TJ8JMR\n1:cpu:/ta-01M9CPCVPBBWKQGS0X21TJ8JMR\n",
   "cgroup_cpu_files": {
     "/sys/fs/cgroup/cpu/cpu.cfs_period_us": "100000",
     "/sys/fs/cgroup/cpu/cpu.cfs_quota_us": "3200000"
@@ -118,7 +118,7 @@
   "lscpu": {
     "cmd": "lscpu",
     "returncode": 0,
-    "stdout": "Architecture:        x86_64\nCPU op-mode(s):      32-bit, 64-bit\nAddress sizes:       46 bits physical, 48 bits virtual\nByte Order:          Little Endian\nCPU(s):              32\nOn-line CPU(s) list: 0-31\nVendor ID:           GenuineIntel\nModel name:          unknown\nCPU family:          6\nModel:               143\nThread(s) per core:  1\nCore(s) per socket:  32\nSocket(s):           1\nStepping:            unknown\nBogoMIPS:            2700.00\nFlags:               fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid rtm avx512f avx512dq rdseed adx smap clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves avx_vnni avx512_bf16 avx512vbmi umip avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg avx512_vpopcntdq la57 rdpid cldemote movdiri movdir64b fsrm md_clear serialize tsxldtrk avx512_fp16 arch_capabilities\nHypervisor vendor:   KVM\nVirtualization type: full\nNUMA node(s):        1\nNUMA node0 CPU(s):   0-31\n",
+    "stdout": "Architecture:        x86_64\nCPU op-mode(s):      32-bit, 64-bit\nAddress sizes:       46 bits physical, 48 bits virtual\nByte Order:          Little Endian\nCPU(s):              32\nOn-line CPU(s) list: 0-31\nVendor ID:           GenuineIntel\nModel name:          unknown\nCPU family:          6\nModel:               143\nThread(s) per core:  1\nCore(s) per socket:  32\nSocket(s):           1\nStepping:            unknown\nBogoMIPS:            2000.00\nFlags:               fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts acpi mmx fxsr sse sse2 ss ht tm pbe syscall nx pdpe1gb rdtscp lm pni pclmulqdq dtes64 monitor ds_cpl vmx smx est tm2 ssse3 sdbg fma cx16 xtpr pdcm pcid dca sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand lahf_lm abm 3dnowprefetch fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid cqm rdt_a avx512f avx512dq rdseed adx smap clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves avx_vnni avx512_bf16 avx512vbmi umip pku ospke waitpkg avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg tme avx512_vpopcntdq la57 rdpid cldemote movdiri movdir64b fsrm md_clear serialize tsxldtrk pconfig arch_lbr ibt avx512_fp16 flush_l1d arch_capabilities\nVirtualization:      VT-x\nNUMA node(s):        1\nNUMA node0 CPU(s):   0-31\n",
     "stderr": ""
   },
   "proc_cpuinfo_model_name": "unknown",
@@ -132,7 +132,7 @@
     "proc_version_contains_gvisor": true,
     "dmesg_contains_gvisor": true,
     "dmesg_returncode": 0,
-    "dmesg_head": "[    0.000000] Starting gVisor...\n[    0.275627] Reading process obituaries...\n[    0.657929] Generating random numbers by fair dice roll...\n[    0.685859] Waiting for children...\n[    0.940899] Checking naughty and nice process list...\n[    1.188559] Creating bureaucratic processes...\n[    1.206583] Accelerating teletypewriter to 9600 baud...\n[    1.533247] Gathering forks...\n[    1.896988] Digging up root...\n[    2.263108] Letting the watchdogs out...\n[    2.713548] DeFUSEing fork bombs...\n[    2.977411] Ready!",
+    "dmesg_head": "[    0.000000] Starting gVisor...\n[    0.171270] Reticulating splines...\n[    0.632713] Synthesizing system calls...\n[    0.852584] Asking an AI agent to fix the bugs...\n[    0.938104] Digging up root...\n[    1.049581] Letting the watchdogs out...\n[    1.243761] Rewriting the kernel in Rust...\n[    1.396081] Waiting for children...\n[    1.733972] Consulting tar man page...\n[    1.875552] Creating process schedule...\n[    2.179201] Singleplexing /dev/ptmx...\n[    2.263709] Ready!",
     "dmesg_stderr": ""
   },
   "which_python": "/usr/bin/python",
@@ -162,11 +162,11 @@
     "stderr": ""
   },
   "compare_measure_help_identical": true,
-  "step_wall_seconds": 15.43,
-  "container_elapsed_seconds": 20.76,
-  "remaining_timeout_seconds": 2679.24,
-  "remaining_cost_cap_seconds": 1431.0,
-  "effective_remaining_seconds": 1431.0,
-  "estimated_cost_usd_h100_cpu_ram": 0.0286,
-  "estimated_cost_usd_at_0_08_per_min": 0.0277
+  "step_wall_seconds": 16.24,
+  "container_elapsed_seconds": 22.69,
+  "remaining_timeout_seconds": 2677.31,
+  "remaining_cost_cap_seconds": 1429.07,
+  "effective_remaining_seconds": 1429.07,
+  "estimated_cost_usd_h100_cpu_ram": 0.0313,
+  "estimated_cost_usd_at_0_08_per_min": 0.0303
 }
