@@ -1,5 +1,5 @@
-"""Native C++ byte-level BPE encoder for allowlisted HuggingFace fast tokenizers, compiled lazily
-into a content-hashed cache with per-document NFC re-encoding and HF fallback for added tokens."""
+"""Native C++ BPE encoder for allowlisted HuggingFace fast tokenizers (byte-level and char-BPE), compiled
+lazily into a content-hashed cache with per-document NFC re-encoding and HF fallback for added tokens."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ import numpy as np
 import pyarrow as pa
 from transformers import PreTrainedTokenizerBase, PreTrainedTokenizerFast
 
-from halo.data.tokenizer_memo import tokenizer_backend_str
+from halo.data.tokenizer_memo import tokenizer_backend_utf8_and_sha256
 from halo.log import warn_once
 
 logger = logging.getLogger(__name__)
@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 SCANNER_QWEN2 = 0
 SCANNER_O200K = 1
 SCANNER_TEKKEN = 2
+SCANNER_CHAR_SP = 3
 
 QWEN2_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|"
@@ -80,6 +81,8 @@ _PROBE_TEXTS: tuple[str, ...] = (
     "longword" * 20 + " " + "x" * 150,
     "def f(x):\n\treturn x * 2  # comment\n\n\n   ",
     "embedded\x00nul\x00bytes",
+    "> </ literal \u2581 <0x41> <0x00> \x0c",
+    "astral in-vocab \U0001f602\U0001f525 and byte-fallback \U0001f63e\U00010fff",
 )
 
 # Process-local caches: lowercase per Halo mutable-module-state convention.
@@ -1051,8 +1054,8 @@ def _resolve_tokenizer_key(tokenizer: Any) -> tuple[str, bytes] | None:
     if not callable(getattr(backend, "to_str", None)):
         logger.debug("Native BPE encoder unsupported for tokenizer: backend_tokenizer missing to_str")
         return None
-    serialized_bytes = tokenizer_backend_str(backend).encode("utf-8")
-    return hashlib.sha256(serialized_bytes).hexdigest(), serialized_bytes
+    serialized_bytes, digest = tokenizer_backend_utf8_and_sha256(backend)
+    return digest, serialized_bytes
 
 
 def _build_verified_encoder(

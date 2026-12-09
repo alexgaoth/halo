@@ -22,6 +22,7 @@ enum ScannerMode : uint32_t {
     SCANNER_QWEN2 = 0u,
     SCANNER_O200K = 1u,
     SCANNER_TEKKEN = 2u,
+    SCANNER_CHAR_SP = 3u,
 };
 
 enum FallbackReason : uint8_t {
@@ -318,6 +319,15 @@ static inline uint64_t hash_bytes(const uint8_t* p, uint32_t len) {
     return h;
 }
 
+static inline uint32_t hash_cp(uint32_t cp) {
+    return (cp ^ (cp >> 16)) * 0x45d9f3bu;
+}
+
+struct AstralSlot {
+    uint32_t cp;
+    int32_t token_id;
+};
+
 struct MergeSlot {
     uint64_t key;
     uint32_t rank;
@@ -367,6 +377,9 @@ struct BpeTables {
     bool ignore_merges = false;
 
     int32_t byte_token_ids[256];
+    int32_t* bmp_token_ids = nullptr;
+    AstralSlot* astral_table = nullptr;
+    uint32_t astral_mask = 0;
 
     MergeSlot* merge_table = nullptr;
     uint32_t merge_mask = 0;
@@ -400,7 +413,11 @@ struct BpeTables {
         const int32_t* vocab_ids,
         uint32_t num_added,
         const uint8_t* added_data,
-        const uint32_t* added_offsets
+        const uint32_t* added_offsets,
+        const int32_t* bmp_ids = nullptr,
+        uint32_t num_astral = 0u,
+        const uint32_t* astral_cps = nullptr,
+        const int32_t* astral_ids = nullptr
     );
     bool build_added_trie(uint32_t num_added, const uint8_t* added_data, const uint32_t* added_offsets);
 
@@ -563,7 +580,11 @@ BpeEncoder* create_encoder_from_tables(
     const int32_t* vocab_ids,
     uint32_t num_added,
     const uint8_t* added_data,
-    const uint32_t* added_offsets
+    const uint32_t* added_offsets,
+    const int32_t* bmp_ids = nullptr,
+    uint32_t num_astral = 0u,
+    const uint32_t* astral_cps = nullptr,
+    const int32_t* astral_ids = nullptr
 );
 
 int scan_debug_qwen2(const uint8_t* data, uint32_t len, const uint32_t** out_offsets, uint32_t* out_num, uint8_t* out_fb, bool has_nfc);

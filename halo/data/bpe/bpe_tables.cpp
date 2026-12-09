@@ -60,9 +60,13 @@ bool BpeTables::init(
     const int32_t* vocab_ids,
     uint32_t num_added,
     const uint8_t* added_data,
-    const uint32_t* added_offsets
+    const uint32_t* added_offsets,
+    const int32_t* bmp_ids,
+    uint32_t num_astral,
+    const uint32_t* astral_cps,
+    const int32_t* astral_ids
 ) {
-    if (mode > SCANNER_TEKKEN) return false;
+    if (mode > SCANNER_CHAR_SP) return false;
     if (num_merges > (1u << 28) || num_vocab > (1u << 28)) return false;
     scanner_mode = mode;
     has_nfc = nfc_flag != 0u;
@@ -127,6 +131,35 @@ bool BpeTables::init(
                     break;
                 }
                 idx = (idx + 1u) & vocab_mask;
+            }
+        }
+    }
+    if (mode == SCANNER_CHAR_SP) {
+        if (!bmp_ids || has_nfc || ignore_merges) return false;
+        bmp_token_ids = static_cast<int32_t*>(std::malloc(65536u * sizeof(int32_t)));
+        if (!bmp_token_ids) return false;
+        std::memcpy(bmp_token_ids, bmp_ids, 65536u * sizeof(int32_t));
+        if (num_astral > 0u) {
+            if (num_astral > (1u << 24) || !astral_cps || !astral_ids) return false;
+            uint32_t abits = 4;
+            while ((1u << abits) < num_astral * 2u + 8u) ++abits;
+            uint32_t acap = 1u << abits;
+            astral_mask = acap - 1u;
+            astral_table = static_cast<AstralSlot*>(std::calloc(acap, sizeof(AstralSlot)));
+            if (!astral_table) return false;
+            for (uint32_t i = 0; i < num_astral; ++i) {
+                uint32_t cp = astral_cps[i];
+                if (cp < 0x10000u) return false;
+                uint32_t idx = hash_cp(cp) & astral_mask;
+                while (true) {
+                    AstralSlot& slot = astral_table[idx];
+                    if (slot.cp == 0u) {
+                        slot = AstralSlot{cp, astral_ids[i]};
+                        break;
+                    }
+                    if (slot.cp == cp) break;
+                    idx = (idx + 1u) & astral_mask;
+                }
             }
         }
     }
@@ -261,6 +294,8 @@ struct PackScratch {
 };
 
 BpeTables::~BpeTables() {
+    std::free(bmp_token_ids);
+    std::free(astral_table);
     std::free(merge_table);
     std::free(vocab_table);
 }
@@ -287,6 +322,7 @@ BpeEncoder::~BpeEncoder() {
 
 bool BpeEncoder::init_state(BpeTables* shared_tables) {
     tables = shared_tables;
+    if (shared_tables->scanner_mode == SCANNER_CHAR_SP) return true;
     cache_slots = static_cast<CacheSlot*>(std::calloc(kCacheSize, sizeof(CacheSlot)));
     if (!cache_slots) return false;
     if (!cache_keys.reserve(1u << 20)) return false;
@@ -309,7 +345,11 @@ BpeEncoder* create_encoder_from_tables(
     const int32_t* vocab_ids,
     uint32_t num_added,
     const uint8_t* added_data,
-    const uint32_t* added_offsets
+    const uint32_t* added_offsets,
+    const int32_t* bmp_ids,
+    uint32_t num_astral,
+    const uint32_t* astral_cps,
+    const int32_t* astral_ids
 ) {
     if (!byte_token_ids) return nullptr;
     BpeTables* tables = static_cast<BpeTables*>(std::calloc(1, sizeof(BpeTables)));
@@ -330,7 +370,11 @@ BpeEncoder* create_encoder_from_tables(
             vocab_ids,
             num_added,
             added_data,
-            added_offsets
+            added_offsets,
+            bmp_ids,
+            num_astral,
+            astral_cps,
+            astral_ids
         )) {
         tables->~BpeTables();
         std::free(tables);

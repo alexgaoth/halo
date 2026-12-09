@@ -425,24 +425,83 @@ static bool decode_gpt2_utf8(
     return true;
 }
 
-static bool parse_normalizer(JsonParser& jp, Buf<uint8_t>& tmp, bool& has_nfc) {
+enum NormalizerKind : uint8_t {
+    NORM_NONE = 0u,
+    NORM_NFC = 1u,
+    NORM_REPLACE_SPACE_SP = 2u,
+};
+
+static bool parse_space_string_pattern(JsonParser& jp, Buf<uint8_t>& tmp, const char* err_msg) {
+    bool saw_str = false;
+    bool other_key = false;
+    auto on_pat = [&](const uint8_t* pk, uint32_t pklen) -> bool {
+        if (!str_eq(pk, pklen, "String")) {
+            other_key = true;
+            return jp.skip_value();
+        }
+        bool is_space = false;
+        if (!jp.read_str_eq(tmp, " ", err_msg, is_space)) return false;
+        if (!is_space) return jp.fail(err_msg);
+        saw_str = true;
+        return true;
+    };
+    if (!jp.parse_object(tmp, err_msg, on_pat)) return false;
+    if (!saw_str || other_key) return jp.fail(err_msg);
+    return true;
+}
+
+static bool parse_normalizer(JsonParser& jp, Buf<uint8_t>& tmp, NormalizerKind& norm_kind) {
     if (jp.consume_null()) {
-        has_nfc = false;
+        norm_kind = NORM_NONE;
         return true;
     }
-    bool is_nfc = false;
+    uint8_t type_kind = 0u;  // 1 = NFC, 2 = Replace
+    bool pat_space_ok = false;
+    bool content_sp_ok = false;
+    bool saw_replace_field = false;
     bool other_key = false;
     auto on_field = [&](const uint8_t* key, uint32_t klen) -> bool {
         if (str_eq(key, klen, "type")) {
-            return jp.read_str_eq(tmp, "NFC", "unsupported normalizer", is_nfc);
+            size_t voff = 0;
+            uint32_t vlen = 0;
+            if (!jp.read_str_val(tmp, voff, vlen, "unsupported normalizer")) return false;
+            if (str_eq(tmp.data + voff, vlen, "NFC")) {
+                type_kind = 1u;
+            } else if (str_eq(tmp.data + voff, vlen, "Replace")) {
+                type_kind = 2u;
+            } else {
+                return jp.fail("unsupported normalizer");
+            }
+            return true;
+        }
+        if (str_eq(key, klen, "pattern")) {
+            saw_replace_field = true;
+            if (!parse_space_string_pattern(jp, tmp, "unsupported normalizer")) return false;
+            pat_space_ok = true;
+            return true;
+        }
+        if (str_eq(key, klen, "content")) {
+            saw_replace_field = true;
+            bool ok = false;
+            if (!jp.read_str_eq(tmp, "\xE2\x96\x81", "unsupported normalizer", ok)) return false;
+            if (!ok) return jp.fail("unsupported normalizer");
+            content_sp_ok = true;
+            return true;
         }
         other_key = true;
         return jp.skip_value();
     };
     if (!jp.parse_object(tmp, "unsupported normalizer", on_field)) return false;
-    if (!is_nfc || other_key) return jp.fail("unsupported normalizer");
-    has_nfc = true;
-    return true;
+    if (other_key) return jp.fail("unsupported normalizer");
+    if (type_kind == 1u && !saw_replace_field) {
+        norm_kind = NORM_NFC;
+        return true;
+    }
+    if (type_kind == 2u && pat_space_ok && content_sp_ok) {
+        norm_kind = NORM_REPLACE_SPACE_SP;
+        return true;
+    }
+    return jp.fail("unsupported normalizer");
 }
 
 static bool parse_split_pretok(JsonParser& jp, Buf<uint8_t>& tmp, uint32_t& scanner_mode) {
@@ -531,26 +590,72 @@ static bool parse_bytelevel_pretok(JsonParser& jp, Buf<uint8_t>& tmp) {
 }
 
 static bool parse_pre_tokenizer(JsonParser& jp, Buf<uint8_t>& tmp, uint32_t& scanner_mode) {
-    bool type_ok = false;
+    uint8_t type_kind = 0u;  // 1 = Sequence, 2 = Split
     bool steps_ok = false;
+    uint32_t seq_mode = 0u;
+    bool split_pat_ok = false;
+    bool split_beh_ok = false;
+    bool split_inv_ok = false;
+    bool saw_split_field = false;
+    bool other_key = false;
     auto on_field = [&](const uint8_t* key, uint32_t klen) -> bool {
         if (str_eq(key, klen, "type")) {
-            return jp.read_str_eq(tmp, "Sequence", "pre_tokenizer is not a 2-step Sequence", type_ok);
+            size_t voff = 0;
+            uint32_t vlen = 0;
+            if (!jp.read_str_val(tmp, voff, vlen, "pre_tokenizer is not a supported Sequence or Split")) {
+                return false;
+            }
+            if (str_eq(tmp.data + voff, vlen, "Sequence")) {
+                type_kind = 1u;
+            } else if (str_eq(tmp.data + voff, vlen, "Split")) {
+                type_kind = 2u;
+            } else {
+                return jp.fail("pre_tokenizer is not a supported Sequence or Split");
+            }
+            return true;
         }
         if (str_eq(key, klen, "pretokenizers")) {
             if (!jp.consume('[') || jp.consume(']')) return jp.fail("pre_tokenizer is not a 2-step Sequence");
-            if (!parse_split_pretok(jp, tmp, scanner_mode)) return false;
+            if (!parse_split_pretok(jp, tmp, seq_mode)) return false;
             if (!jp.consume(',')) return jp.fail("pre_tokenizer is not a 2-step Sequence");
             if (!parse_bytelevel_pretok(jp, tmp)) return false;
             if (!jp.consume(']')) return jp.fail("pre_tokenizer is not a 2-step Sequence");
             steps_ok = true;
             return true;
         }
+        if (str_eq(key, klen, "pattern")) {
+            saw_split_field = true;
+            if (!parse_space_string_pattern(jp, tmp, "unsupported Split pattern")) return false;
+            split_pat_ok = true;
+            return true;
+        }
+        if (str_eq(key, klen, "behavior")) {
+            saw_split_field = true;
+            bool ok = false;
+            if (!jp.read_str_eq(tmp, "MergedWithPrevious", "unsupported Split behavior", ok)) return false;
+            if (!ok) return jp.fail("unsupported Split behavior");
+            split_beh_ok = true;
+            return true;
+        }
+        if (str_eq(key, klen, "invert")) {
+            saw_split_field = true;
+            if (!jp.expect_false("unsupported Split invert flag")) return false;
+            split_inv_ok = true;
+            return true;
+        }
+        other_key = true;
         return jp.skip_value();
     };
-    if (!jp.parse_object(tmp, "pre_tokenizer is not a 2-step Sequence", on_field)) return false;
-    if (!type_ok || !steps_ok) return jp.fail("pre_tokenizer is not a 2-step Sequence");
-    return true;
+    if (!jp.parse_object(tmp, "pre_tokenizer is not a supported Sequence or Split", on_field)) return false;
+    if (type_kind == 1u && steps_ok && !saw_split_field) {
+        scanner_mode = seq_mode;
+        return true;
+    }
+    if (type_kind == 2u && !steps_ok && !other_key && split_pat_ok && split_beh_ok && split_inv_ok) {
+        scanner_mode = SCANNER_CHAR_SP;
+        return true;
+    }
+    return jp.fail("pre_tokenizer is not a supported Sequence or Split");
 }
 
 static bool parse_added_tokens(
@@ -568,7 +673,7 @@ static bool parse_added_tokens(
     if (jp.consume_null()) return true;
     return jp.parse_array("added_tokens is not a list", [&]() -> bool {
         bool saw_content = false;
-        uint8_t norm = 0u;
+        uint8_t norm = 2u;
         cat.clear();
         auto on_field = [&](const uint8_t* key, uint32_t klen) -> bool {
             if (str_eq(key, klen, "content")) {
@@ -584,7 +689,7 @@ static bool parse_added_tokens(
                 if (jp.read_bool(b)) {
                     norm = b ? 1u : 0u;
                 } else if (jp.consume_null()) {
-                    norm = 0u;
+                    norm = 2u;
                 } else {
                     return jp.fail("malformed added_tokens entry");
                 }
@@ -705,13 +810,17 @@ static bool parse_model(
     Buf<int32_t>& merge_left,
     Buf<int32_t>& merge_right,
     Buf<int32_t>& merge_out,
-    bool& ignore_merges
+    bool& ignore_merges,
+    bool& byte_fallback,
+    bool& has_unk_token
 ) {
     bool type_ok = false;
     bool saw_vocab = false;
     bool saw_merges = false;
     bool merges_parsed = false;
     ignore_merges = false;
+    byte_fallback = false;
+    has_unk_token = false;
     const uint8_t* merges_start = nullptr;
     const uint8_t* merges_end = nullptr;
 
@@ -723,7 +832,10 @@ static bool parse_model(
             return jp.consume_null() || jp.fail("non-null BPE dropout");
         }
         if (str_eq(key, klen, "byte_fallback")) {
-            return jp.expect_false("BPE byte_fallback is enabled");
+            bool b = false;
+            if (!jp.read_bool(b)) return jp.fail("invalid BPE byte_fallback flag");
+            byte_fallback = b;
+            return true;
         }
         if (str_eq(key, klen, "continuing_subword_prefix")) {
             return parse_empty_or_null_str(jp, tmp, "non-empty continuing_subword_prefix");
@@ -738,7 +850,13 @@ static bool parse_model(
             return true;
         }
         if (str_eq(key, klen, "unk_token")) {
-            return jp.consume_null() || jp.fail("non-null BPE unk_token");
+            if (jp.consume_null()) {
+                has_unk_token = false;
+                return true;
+            }
+            if (!jp.skip_string()) return false;
+            has_unk_token = true;
+            return true;
         }
         if (str_eq(key, klen, "vocab")) {
             if (!parse_vocab(jp, vmap)) return false;
@@ -816,7 +934,7 @@ static bool pack_meta_buf(
         for (size_t i = 0; i < n_added; ++i) {
             uint32_t off = added_offsets.data[i];
             uint32_t len = added_offsets.data[i + 1u] - off;
-            if (added_norm.data[i] && has_non_ascii(added_raw.data + off, len)) {
+            if (added_norm.data[i] == 1u && has_non_ascii(added_raw.data + off, len)) {
                 ++num_nfc_cands;
                 if (!append_pod(out, len) || !out.append(added_raw.data + off, len)) return false;
             }
@@ -826,14 +944,31 @@ static bool pack_meta_buf(
     return out.len <= UINT32_MAX;
 }
 
+static inline int upper_hex_val(uint8_t c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static inline bool parse_byte_fallback_token(const uint8_t* ptr, uint32_t len, uint8_t& out_byte) {
+    if (len != 6u || ptr[0] != '<' || ptr[1] != '0' || ptr[2] != 'x' || ptr[5] != '>') return false;
+    int hi = upper_hex_val(ptr[3]);
+    int lo = upper_hex_val(ptr[4]);
+    if (hi < 0 || lo < 0) return false;
+    out_byte = (uint8_t)((hi << 4) | lo);
+    return true;
+}
+
 static bool build_from_json(JsonParser& jp, BpeEncoder*& out_enc, Buf<uint8_t>& meta_buf) {
     Buf<uint8_t> tmp, cat, added_raw, added_norm;
     Buf<uint32_t> added_offsets;
     if (!added_offsets.push_back(0u)) return jp.fail("allocation failed");
     VocabStrMap vmap;
     Buf<int32_t> merge_left, merge_right, merge_out;
-    bool has_nfc = false;
+    NormalizerKind norm_kind = NORM_NONE;
     bool ignore_merges = false;
+    bool byte_fallback = false;
+    bool has_unk_token = false;
     bool saw_pretok = false;
     bool saw_model = false;
     uint32_t scanner_mode = 0u;
@@ -841,14 +976,17 @@ static bool build_from_json(JsonParser& jp, BpeEncoder*& out_enc, Buf<uint8_t>& 
     auto on_root = [&](const uint8_t* key, uint32_t klen) -> bool {
         if (str_eq(key, klen, "padding")) return jp.consume_null() || jp.fail("backend padding is enabled");
         if (str_eq(key, klen, "truncation")) return jp.consume_null() || jp.fail("backend truncation is enabled");
-        if (str_eq(key, klen, "normalizer")) return parse_normalizer(jp, tmp, has_nfc);
+        if (str_eq(key, klen, "normalizer")) return parse_normalizer(jp, tmp, norm_kind);
         if (str_eq(key, klen, "pre_tokenizer")) {
             if (!parse_pre_tokenizer(jp, tmp, scanner_mode)) return false;
             saw_pretok = true;
             return true;
         }
         if (str_eq(key, klen, "model")) {
-            if (!parse_model(jp, tmp, cat, vmap, merge_left, merge_right, merge_out, ignore_merges)) {
+            if (!parse_model(
+                    jp, tmp, cat, vmap, merge_left, merge_right, merge_out,
+                    ignore_merges, byte_fallback, has_unk_token
+                )) {
                 return false;
             }
             saw_model = true;
@@ -863,13 +1001,88 @@ static bool build_from_json(JsonParser& jp, BpeEncoder*& out_enc, Buf<uint8_t>& 
 
     jp.skip_ws();
     if (jp.p != jp.end) return jp.fail("malformed JSON: trailing data");
-    if (!saw_pretok) return jp.fail("pre_tokenizer is not a 2-step Sequence");
+    if (!saw_pretok) return jp.fail("pre_tokenizer is not a supported Sequence or Split");
     if (!saw_model) return jp.fail("model is not BPE");
+    if (merge_left.len > UINT32_MAX || added_norm.len > UINT32_MAX) {
+        return jp.fail("table size exceeds uint32");
+    }
+
+    int32_t byte_ids[256];
+    for (int i = 0; i < 256; ++i) byte_ids[i] = -1;
+
+    if (scanner_mode == SCANNER_CHAR_SP) {
+        if (norm_kind != NORM_REPLACE_SPACE_SP) return jp.fail("unsupported normalizer");
+        if (!byte_fallback) return jp.fail("char-BPE requires byte_fallback");
+        if (ignore_merges) return jp.fail("char-BPE with ignore_merges is unsupported");
+        for (size_t i = 0; i < added_norm.len; ++i) {
+            if (added_norm.data[i] != 0u) {
+                return jp.fail("char-BPE with normalized added_tokens is unsupported");
+            }
+        }
+        Buf<int32_t> bmp_ids;
+        Buf<uint32_t> astral_cps;
+        Buf<int32_t> astral_ids;
+        if (!bmp_ids.resize(65536u)) return jp.fail("allocation failed");
+        for (uint32_t i = 0; i < 65536u; ++i) bmp_ids.data[i] = -1;
+        for (uint32_t i = 0; i < vmap.cap; ++i) {
+            const VocabSlot& sl = vmap.slots[i];
+            if (sl.hash_tag == 0u || sl.key_len == 0u) continue;
+            const uint8_t* kptr = vmap.arena.data + sl.key_off;
+            uint8_t bv = 0;
+            if (parse_byte_fallback_token(kptr, sl.key_len, bv)) {
+                byte_ids[bv] = sl.token_id;
+                continue;
+            }
+            uint32_t cp = 0, clen = 0;
+            if (decode_utf8(kptr, 0u, sl.key_len, cp, clen) && clen == sl.key_len) {
+                if (cp < 65536u) {
+                    bmp_ids.data[cp] = sl.token_id;
+                } else if (!astral_cps.push_back(cp) || !astral_ids.push_back(sl.token_id)) {
+                    return jp.fail("allocation failed");
+                }
+            }
+        }
+        for (int b = 0; b < 256; ++b) {
+            if (byte_ids[b] < 0) return jp.fail("vocab missing required <0xXX> byte fallback symbol");
+        }
+        if (bmp_ids.data[0x2581u] < 0) return jp.fail("vocab missing required U+2581 symbol");
+        // Normalizer maps every ASCII space to U+2581; bake it into the BMP lookup table.
+        bmp_ids.data[' '] = bmp_ids.data[0x2581u];
+        if (astral_cps.len > UINT32_MAX) return jp.fail("table size exceeds uint32");
+        if (!pack_meta_buf(false, added_raw, added_offsets, added_norm, meta_buf)) {
+            return jp.fail("allocation failed");
+        }
+        out_enc = create_encoder_from_tables(
+            SCANNER_CHAR_SP,
+            0u,
+            0u,
+            byte_ids,
+            (uint32_t)merge_left.len,
+            merge_left.len ? merge_left.data : nullptr,
+            merge_right.len ? merge_right.data : nullptr,
+            merge_out.len ? merge_out.data : nullptr,
+            0u,
+            nullptr,
+            nullptr,
+            nullptr,
+            (uint32_t)added_norm.len,
+            added_raw.len ? added_raw.data : nullptr,
+            added_offsets.data,
+            bmp_ids.data,
+            (uint32_t)astral_cps.len,
+            astral_cps.len ? astral_cps.data : nullptr,
+            astral_ids.len ? astral_ids.data : nullptr
+        );
+        return out_enc != nullptr || jp.fail("native BPE encoder initialization failed");
+    }
+
+    if (norm_kind != NORM_NONE && norm_kind != NORM_NFC) return jp.fail("unsupported normalizer");
+    if (byte_fallback) return jp.fail("BPE byte_fallback is enabled");
+    if (has_unk_token) return jp.fail("non-null BPE unk_token");
+    bool has_nfc = (norm_kind == NORM_NFC);
 
     uint16_t cp_to_byte[512];
     build_gpt2_cp_to_byte(cp_to_byte);
-    int32_t byte_ids[256];
-    for (int i = 0; i < 256; ++i) byte_ids[i] = -1;
 
     Buf<uint8_t> vocab_raw, dec;
     Buf<uint32_t> vocab_offsets;
@@ -895,9 +1108,7 @@ static bool build_from_json(JsonParser& jp, BpeEncoder*& out_enc, Buf<uint8_t>& 
         if (byte_ids[b] < 0) return jp.fail("vocab missing required ByteLevel base symbol");
     }
 
-    if (merge_left.len > UINT32_MAX || vocab_ids.len > UINT32_MAX || added_norm.len > UINT32_MAX) {
-        return jp.fail("table size exceeds uint32");
-    }
+    if (vocab_ids.len > UINT32_MAX) return jp.fail("table size exceeds uint32");
     if (!pack_meta_buf(has_nfc, added_raw, added_offsets, added_norm, meta_buf)) {
         return jp.fail("allocation failed");
     }

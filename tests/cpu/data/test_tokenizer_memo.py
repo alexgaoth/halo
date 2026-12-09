@@ -9,6 +9,8 @@ from datasets import Dataset, DatasetDict
 from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
 
+from halo.data import tokenizer_memo
+from halo.data.bpe import encoder as bpe_encoder
 from halo.data.bpe.encoder import QWEN2_PATTERN, resolve_cached_encoder_key
 from halo.data.pipeline import coordinated_map, map_cache_key
 from halo.data.pipeline.text_rows import build_text_row_processor
@@ -119,6 +121,48 @@ def test_map_cache_name_and_metadata_identical_with_scope(tmp_path, monkeypatch)
         for d in ("a", "b")
     ]
     assert metas[0] == metas[1]
+
+
+def test_resolve_tokenizer_key_memoized_within_scope(monkeypatch):
+    tok_a, tok_b = _build_tokenizer(), _build_tokenizer()
+    tok_b.add_tokens(["<extra_key_b>"])
+    counts_a = _attach_spies(tok_a, monkeypatch)
+    counts_b = _attach_spies(tok_b, monkeypatch)
+    real_sha256 = tokenizer_memo.hashlib.sha256
+    sha_calls = 0
+
+    def _spy_sha256(data: bytes):
+        nonlocal sha_calls
+        sha_calls += 1
+        return real_sha256(data)
+
+    monkeypatch.setattr(tokenizer_memo.hashlib, "sha256", _spy_sha256)
+
+    with tokenizer_memo_scope():
+        key_a1 = bpe_encoder._resolve_tokenizer_key(tok_a)
+        key_a2 = bpe_encoder._resolve_tokenizer_key(tok_a)
+        enc_a1 = resolve_cached_encoder_key(tok_a)
+        enc_a2 = resolve_cached_encoder_key(tok_a)
+        key_b1 = bpe_encoder._resolve_tokenizer_key(tok_b)
+        key_b2 = bpe_encoder._resolve_tokenizer_key(tok_b)
+        assert key_a1 is not None and key_a2 is not None and key_b1 is not None and key_b2 is not None
+        assert key_a1[0] == key_a2[0] == enc_a1 == enc_a2
+        assert key_a1[1] is key_a2[1]
+        assert key_b1[0] == key_b2[0] != key_a1[0]
+        assert counts_a["to_str"] == 1 and counts_b["to_str"] == 1
+        assert sha_calls == 2
+
+    # Outside any scope, each call recomputes instead of reading a stale cache.
+    out_1 = bpe_encoder._resolve_tokenizer_key(tok_a)
+    out_2 = bpe_encoder._resolve_tokenizer_key(tok_a)
+    assert out_1 is not None and out_2 is not None and out_1[0] == out_2[0] == key_a1[0]
+    assert counts_a["to_str"] == 3
+    assert sha_calls == 4
+
+    tok_a.add_tokens(["<after_scope_token>"])
+    out_3 = bpe_encoder._resolve_tokenizer_key(tok_a)
+    assert out_3 is not None and out_3[0] != key_a1[0]
+    assert sha_calls == 5
 
 
 if __name__ == "__main__":

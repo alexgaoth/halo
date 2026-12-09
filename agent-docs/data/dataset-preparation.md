@@ -273,8 +273,10 @@ copies, plus the baked dataset for an S3 or Hub output. The directory is named a
 output first removes the copies a killed bake left there. Completion-only labels are stored at the integer
 width of `input_ids` (`int32`).
 
-For unmodified fast tokenizers on the allowlisted byte-level BPE pipelines (`NFC` or null normalizer, Qwen2, o200k or
-tekken regex split with `ByteLevel`, plain BPE with optional `ignore_merges`; `halo/data/bpe/encoder.py`), the batched
+For unmodified fast tokenizers on the allowlisted BPE pipelines — byte-level (`NFC` or null normalizer, Qwen2, o200k or
+tekken regex split with `ByteLevel`, plain BPE with optional `ignore_merges`) and char-BPE (`Replace(" " -> "▁")`
+normalizer, `Split(" ", MergedWithPrevious)` pre-tokenizer, BPE with `byte_fallback` over `<0x00>`–`<0xFF>` and
+`normalized: false` added tokens, such as Gemma 4; `halo/data/bpe/encoder.py`) — the batched
 text path uses a native C++ encoder whose sources compile in parallel per translation unit (`g++ -c` then `g++ -shared`,
 keyed by every source/header file, per-unit flags, and compiler version) and parse `backend.to_str()` UTF-8 bytes
 directly in C++ to validate the pipeline, construct the BPE tables, and extract parity-probe tokens (adding Python
@@ -289,7 +291,7 @@ tokenizer and native-BPE setup; native-BPE runs stay in memory with a determinis
 tokenizers spill once to a single scratch Arrow file so the forked fused path can memory-map it. Every other input
 loads in a forked child process, which sends the memory-mapped `DatasetDict` back over a pipe while the parent loads
 the tokenizer or processor and builds the native encoder; the child is reaped before any worker pool forks. Within that call, `tokenizer_memo_scope` (`halo/data/tokenizer_memo.py`)
-reads each tokenizer's `backend.to_str()` and `len(tokenizer)` once and clears them on exit. When a batch carries a
+reads each tokenizer's `backend.to_str()`, its UTF-8 bytes and sha256 digest, and `len(tokenizer)` once and clears them on exit. When a batch carries a
 non-null Arrow `string` or `large_string` column, the encoder reads its UTF-8 and offset buffers directly, applies
 truncation and EOS append in C++ into Python-owned buffers, splices any per-document fallback rows, and returns a
 PyArrow table without materializing Python lists; plain mappings and null-bearing batches stay on the Python path.

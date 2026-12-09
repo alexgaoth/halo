@@ -30,6 +30,17 @@ static inline bool lookup_vocab(const BpeTables* t, const uint8_t* ptr, uint32_t
     }
 }
 
+static inline int32_t lookup_astral(const BpeTables* t, uint32_t cp) {
+    if (!t->astral_table) return -1;
+    uint32_t idx = hash_cp(cp) & t->astral_mask;
+    while (true) {
+        const AstralSlot& slot = t->astral_table[idx];
+        if (slot.cp == cp) return slot.token_id;
+        if (slot.cp == 0u) return -1;
+        idx = (idx + 1u) & t->astral_mask;
+    }
+}
+
 static inline bool lookup_merge(
     const BpeTables* t, int32_t left, int32_t right, uint32_t& out_rank, int32_t& out_merged
 ) {
@@ -120,26 +131,100 @@ static inline bool heap_push(BpeEncoder& enc, const HeapItem& item) {
     return true;
 }
 
+static inline void heap_sift_down(HeapItem* h, size_t n, size_t i) {
+    HeapItem item = h[i];
+    while (true) {
+        size_t l = (i << 1) + 1u;
+        if (l >= n) break;
+        size_t r = l + 1u;
+        size_t smallest = i;
+        if (heap_less(h[l], item)) smallest = l;
+        if (r < n && heap_less(h[r], smallest == i ? item : h[l])) smallest = r;
+        if (smallest == i) break;
+        h[i] = h[smallest];
+        i = smallest;
+    }
+    h[i] = item;
+}
+
+static inline void heapify(BpeEncoder& enc) {
+    size_t n = enc.scratch_heap.len;
+    if (n <= 1u) return;
+    HeapItem* h = enc.scratch_heap.data;
+    for (size_t i = n >> 1; i > 0u; --i) {
+        heap_sift_down(h, n, i - 1u);
+    }
+}
+
 static inline HeapItem heap_pop(BpeEncoder& enc) {
     HeapItem* h = enc.scratch_heap.data;
     HeapItem top = h[0];
-    HeapItem last = h[--enc.scratch_heap.len];
-    size_t n = enc.scratch_heap.len;
+    size_t n = --enc.scratch_heap.len;
     if (n > 0u) {
-        size_t i = 0;
-        while (true) {
-            size_t l = (i << 1) + 1u;
-            size_t r = l + 1u;
-            size_t smallest = i;
-            if (l < n && heap_less(h[l], last)) smallest = l;
-            if (r < n && heap_less(h[r], smallest == i ? last : h[l])) smallest = r;
-            if (smallest == i) break;
-            h[i] = h[smallest];
-            i = smallest;
-        }
-        h[i] = last;
+        h[0] = h[n];
+        heap_sift_down(h, n, 0u);
     }
     return top;
+}
+
+static inline bool run_heap_merges(BpeEncoder& enc, uint32_t n) {
+    const BpeTables* t = enc.tables;
+    if (!enc.scratch_prev.resize(n) || !enc.scratch_next.resize(n)) {
+        enc.oom = true;
+        return false;
+    }
+    enc.scratch_heap.clear();
+    int32_t* syms = enc.scratch_syms.data;
+    uint32_t* prv_arr = enc.scratch_prev.data;
+    uint32_t* nxt_arr = enc.scratch_next.data;
+
+    for (uint32_t i = 0; i < n; ++i) {
+        prv_arr[i] = (i == 0u) ? UINT32_MAX : (i - 1u);
+        nxt_arr[i] = (i + 1u == n) ? UINT32_MAX : (i + 1u);
+    }
+    for (uint32_t i = 0; i + 1u < n; ++i) {
+        uint32_t r = 0;
+        int32_t m = 0;
+        if (lookup_merge(t, syms[i], syms[i + 1u], r, m)) {
+            if (!enc.scratch_heap.push_back(HeapItem{r, i, syms[i], syms[i + 1u], m})) {
+                enc.oom = true;
+                return false;
+            }
+        }
+    }
+    heapify(enc);
+
+    while (enc.scratch_heap.len > 0u) {
+        HeapItem top = heap_pop(enc);
+        uint32_t pos = top.pos;
+        int32_t lsym = syms[pos];
+        if (lsym != top.left_sym) continue;
+        uint32_t nxt = nxt_arr[pos];
+        if (nxt == UINT32_MAX || syms[nxt] != top.right_sym) continue;
+
+        syms[pos] = top.merged_id;
+        syms[nxt] = -1;
+        uint32_t nnxt = nxt_arr[nxt];
+        nxt_arr[pos] = nnxt;
+        if (nnxt != UINT32_MAX) prv_arr[nnxt] = pos;
+
+        uint32_t prv = prv_arr[pos];
+        if (prv != UINT32_MAX) {
+            uint32_t r = 0;
+            int32_t m = 0;
+            if (lookup_merge(t, syms[prv], top.merged_id, r, m)) {
+                if (!heap_push(enc, HeapItem{r, prv, syms[prv], top.merged_id, m})) return false;
+            }
+        }
+        if (nnxt != UINT32_MAX) {
+            uint32_t r = 0;
+            int32_t m = 0;
+            if (lookup_merge(t, top.merged_id, syms[nnxt], r, m)) {
+                if (!heap_push(enc, HeapItem{r, pos, top.merged_id, syms[nnxt], m})) return false;
+            }
+        }
+    }
+    return true;
 }
 
 __attribute__((noinline)) void bpe_small(
@@ -213,67 +298,82 @@ __attribute__((noinline)) void bpe_small(
 
 __attribute__((noinline)) void bpe_large(BpeEncoder& enc, const uint8_t* ptr, uint32_t len) {
     const BpeTables* t = enc.tables;
-    if (!enc.scratch_syms.resize(len) || !enc.scratch_prev.resize(len) || !enc.scratch_next.resize(len)) {
+    if (!enc.scratch_syms.resize(len)) {
         enc.oom = true;
         return;
     }
-    enc.scratch_heap.clear();
-
     int32_t* syms = enc.scratch_syms.data;
-    uint32_t* prv_arr = enc.scratch_prev.data;
-    uint32_t* nxt_arr = enc.scratch_next.data;
-
-    for (uint32_t i = 0; i < len; ++i) {
-        syms[i] = t->byte_token_ids[ptr[i]];
-        prv_arr[i] = (i == 0u) ? UINT32_MAX : (i - 1u);
-        nxt_arr[i] = (i + 1u == len) ? UINT32_MAX : (i + 1u);
-    }
-    for (uint32_t i = 0; i + 1u < len; ++i) {
-        uint32_t r = 0;
-        int32_t m = 0;
-        if (lookup_merge(t, syms[i], syms[i + 1u], r, m)) {
-            if (!heap_push(enc, HeapItem{r, i, syms[i], syms[i + 1u], m})) return;
-        }
-    }
-
-    while (enc.scratch_heap.len > 0u) {
-        HeapItem top = heap_pop(enc);
-        uint32_t pos = top.pos;
-        int32_t lsym = syms[pos];
-        if (lsym != top.left_sym) continue;
-        uint32_t nxt = nxt_arr[pos];
-        if (nxt == UINT32_MAX || syms[nxt] != top.right_sym) continue;
-
-        syms[pos] = top.merged_id;
-        syms[nxt] = -1;
-        uint32_t nnxt = nxt_arr[nxt];
-        nxt_arr[pos] = nnxt;
-        if (nnxt != UINT32_MAX) prv_arr[nnxt] = pos;
-
-        uint32_t prv = prv_arr[pos];
-        if (prv != UINT32_MAX) {
-            uint32_t r = 0;
-            int32_t m = 0;
-            if (lookup_merge(t, syms[prv], top.merged_id, r, m)) {
-                if (!heap_push(enc, HeapItem{r, prv, syms[prv], top.merged_id, m})) return;
-            }
-        }
-        if (nnxt != UINT32_MAX) {
-            uint32_t r = 0;
-            int32_t m = 0;
-            if (lookup_merge(t, top.merged_id, syms[nnxt], r, m)) {
-                if (!heap_push(enc, HeapItem{r, pos, top.merged_id, syms[nnxt], m})) return;
-            }
-        }
-    }
+    for (uint32_t i = 0; i < len; ++i) syms[i] = t->byte_token_ids[ptr[i]];
+    if (!run_heap_merges(enc, len)) return;
 
     enc.scratch_piece_ids.clear();
+    const uint32_t* nxt_arr = enc.scratch_next.data;
     for (uint32_t i = 0; i != UINT32_MAX; i = nxt_arr[i]) {
         if (!enc.scratch_piece_ids.push_back(syms[i])) {
             enc.oom = true;
             return;
         }
     }
+}
+
+__attribute__((noinline)) uint8_t encode_doc_char_sp(
+    BpeEncoder& enc, const uint8_t* data, uint32_t len, OutSink& sink
+) {
+    if (len == 0u) return 0u;
+    const BpeTables* t = enc.tables;
+    if (t->contains_added_token(data, len)) return FALLBACK_HF;
+    if (!enc.scratch_syms.resize(len)) {
+        enc.oom = true;
+        return FALLBACK_HF;
+    }
+
+    int32_t* syms = enc.scratch_syms.data;
+    const int32_t* bmp = t->bmp_token_ids;
+    const int32_t* byte_ids = t->byte_token_ids;
+    uint32_t n = 0;
+    uint32_t pos = 0;
+    while (pos < len) {
+        uint8_t b0 = data[pos];
+        if (__builtin_expect(b0 < 0x80u, 1)) {
+            int32_t tid = bmp[b0];
+            syms[n++] = (tid >= 0) ? tid : byte_ids[b0];
+            ++pos;
+        } else {
+            uint32_t cp = 0, clen = 0;
+            if (!decode_utf8(data, pos, len, cp, clen)) return FALLBACK_HF;
+            int32_t tid = (cp < 65536u) ? bmp[cp] : lookup_astral(t, cp);
+            if (tid >= 0) {
+                syms[n++] = tid;
+            } else {
+                for (uint32_t k = 0; k < clen; ++k) {
+                    syms[n++] = byte_ids[data[pos + k]];
+                }
+            }
+            pos += clen;
+        }
+    }
+
+    if (n == 0u || (!sink.grow && sink.len >= sink.doc_limit)) return 0u;
+    if (n == 1u) {
+        if (!sink.push_back(syms[0])) {
+            enc.oom = true;
+            return FALLBACK_HF;
+        }
+        return 0u;
+    }
+    if (!run_heap_merges(enc, n)) return FALLBACK_HF;
+
+    size_t doc_start = sink.current_len();
+    const uint32_t* nxt_arr = enc.scratch_next.data;
+    for (uint32_t i = 0; i != UINT32_MAX; i = nxt_arr[i]) {
+        if (!sink.grow && sink.len >= sink.doc_limit) break;
+        if (!sink.push_back(syms[i])) {
+            enc.oom = true;
+            sink.rewind(doc_start);
+            return FALLBACK_HF;
+        }
+    }
+    return 0u;
 }
 
 }  // namespace
@@ -366,11 +466,12 @@ uint8_t encode_doc_dispatch(
         return encode_doc_with_scanner(enc, data, len, check_nfc, truncate, sink, scan_next_piece_qwen2);
     }
     if (mode == SCANNER_O200K) return enc.encode_doc_o200k(data, len, check_nfc, truncate, sink);
-    return enc.encode_doc_tekken(data, len, check_nfc, truncate, sink);
+    if (mode == SCANNER_TEKKEN) return enc.encode_doc_tekken(data, len, check_nfc, truncate, sink);
+    return encode_doc_char_sp(enc, data, len, sink);
 }
 
 bool valid_scanner_mode(uint32_t mode) {
-    return mode == SCANNER_QWEN2 || mode == SCANNER_O200K || mode == SCANNER_TEKKEN;
+    return mode == SCANNER_QWEN2 || mode == SCANNER_O200K || mode == SCANNER_TEKKEN || mode == SCANNER_CHAR_SP;
 }
 
 int encode_batch_impl(
