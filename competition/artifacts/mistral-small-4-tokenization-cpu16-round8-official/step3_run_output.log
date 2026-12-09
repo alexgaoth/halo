@@ -2,7 +2,7 @@
 [compare] mistral-small-4-tokenization-cpu16: 10 measured launches and 2 discarded warm-up launches, each a cold tokenization run over the whole sample on 16 pinned CPUs. A launch an earlier run of the same base, head and kit finished is read back.
 
 Fetching 11 files:   0%|          | 0/11 [00:00<?, ?it/s]
-Fetching 11 files: 100%|██████████| 11/11 [00:00<00:00, 2502.70it/s]
+Fetching 11 files: 100%|██████████| 11/11 [00:00<00:00, 2340.45it/s]
 [compare] mistral-small-4-tokenization-cpu16 whole sample head in /tmp/track-root-ab/results/mistral-small-4-tokenization-cpu16/sample/warm-up-head
 [compare] mistral-small-4-tokenization-cpu16 whole sample base in /tmp/track-root-ab/results/mistral-small-4-tokenization-cpu16/sample/warm-up-base
 [compare] mistral-small-4-tokenization-cpu16 whole sample base in /tmp/track-root-ab/results/mistral-small-4-tokenization-cpu16/sample/base-1
@@ -15,9 +15,9 @@ Fetching 11 files: 100%|██████████| 11/11 [00:00<00:00, 2502
 [compare] mistral-small-4-tokenization-cpu16 whole sample base in /tmp/track-root-ab/results/mistral-small-4-tokenization-cpu16/sample/base-4
 [compare] mistral-small-4-tokenization-cpu16 whole sample base in /tmp/track-root-ab/results/mistral-small-4-tokenization-cpu16/sample/base-5
 [compare] mistral-small-4-tokenization-cpu16 whole sample head in /tmp/track-root-ab/results/mistral-small-4-tokenization-cpu16/sample/head-5
-mistral-small-4-tokenization-cpu16: base f08583f65e4b, head 77e4a6098a5e
+mistral-small-4-tokenization-cpu16: base f08583f65e4b, head 5a48dd43ac1e
 CPU only: 16 map workers on CPUs 0-15
 point                   base text-tokens/s  head text-tokens/s  speedup  checks
-whole sample                   5,045,040.0        24,059,240.3    4.769  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
-gain (geometric mean over 1 of 1 points): 4.769 (+376.9%, 1 points outside noise)
+whole sample                   4,445,230.5        23,767,655.8    5.347  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
+gain (geometric mean over 1 of 1 points): 5.347 (+434.7%, 1 points outside noise)
 [compare] wrote /tmp/track-root-ab/results/mistral-small-4-tokenization-cpu16/result.json
