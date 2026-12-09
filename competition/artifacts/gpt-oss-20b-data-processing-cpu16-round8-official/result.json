@@ -27,9 +27,9 @@
  ],
  "warm_up": "run",
  "base_commit": "f08583f65e4bb927f0f3d61d6d16daaa01ef7824",
- "head_commit": "fc9e2625a81bb5a7e331ee5ffc8db0df17d36fda",
+ "head_commit": "5a48dd43ac1eb8c26f9032a7b5895279c51ed6a8",
  "head": {
-  "commit": "fc9e2625a81bb5a7e331ee5ffc8db0df17d36fda",
+  "commit": "5a48dd43ac1eb8c26f9032a7b5895279c51ed6a8",
   "modified": false,
   "changes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
  },
@@ -368,115 +368,115 @@
    "fit_problems": [],
    "base_fits": true,
    "head_fits": true,
-   "base_rate": 3283.2096657692564,
+   "base_rate": 3294.241665568586,
    "base_repeats": [
-    3348.2890243085785,
-    3327.7870216306155,
-    3252.2440483933915,
-    3283.2096657692564,
-    3268.935307770259
+    3301.637612255679,
+    3200.9218654972633,
+    3294.241665568586,
+    3265.199503689675,
+    3308.0816434549606
    ],
-   "base_launch_seconds": 47.6,
-   "base_cpu_share": 0.715592144913949,
+   "base_launch_seconds": 52.8,
+   "base_cpu_share": 0.6870346883647384,
    "base_cgroup_cpu_share": null,
    "base_launches": [
     {
-     "input_rows_per_second": 3348.2890243085785,
-     "total_s": 29.866,
-     "cpu_seconds": 341.95,
-     "launch_seconds": 47.2,
+     "input_rows_per_second": 3301.637612255679,
+     "total_s": 30.288,
+     "cpu_seconds": 332.11,
+     "launch_seconds": 54.3,
      "cgroup_cpu_seconds": null,
      "dir": "/tmp/track-root-ab/results/gpt-oss-20b-data-processing-cpu16/sample/base-1"
     },
     {
-     "input_rows_per_second": 3327.7870216306155,
-     "total_s": 30.05,
-     "cpu_seconds": 345.05,
-     "launch_seconds": 46.8,
+     "input_rows_per_second": 3200.9218654972633,
+     "total_s": 31.241,
+     "cpu_seconds": 338.27,
+     "launch_seconds": 52.8,
      "cgroup_cpu_seconds": null,
      "dir": "/tmp/track-root-ab/results/gpt-oss-20b-data-processing-cpu16/sample/base-2"
     },
     {
-     "input_rows_per_second": 3252.2440483933915,
-     "total_s": 30.748,
-     "cpu_seconds": 342.15,
-     "launch_seconds": 47.6,
+     "input_rows_per_second": 3294.241665568586,
+     "total_s": 30.356,
+     "cpu_seconds": 333.69,
+     "launch_seconds": 51.5,
      "cgroup_cpu_seconds": null,
      "dir": "/tmp/track-root-ab/results/gpt-oss-20b-data-processing-cpu16/sample/base-3"
     },
     {
-     "input_rows_per_second": 3283.2096657692564,
-     "total_s": 30.458,
-     "cpu_seconds": 351.06,
-     "launch_seconds": 48.1,
+     "input_rows_per_second": 3265.199503689675,
+     "total_s": 30.626,
+     "cpu_seconds": 337.79,
+     "launch_seconds": 52.6,
      "cgroup_cpu_seconds": null,
      "dir": "/tmp/track-root-ab/results/gpt-oss-20b-data-processing-cpu16/sample/base-4"
     },
     {
-     "input_rows_per_second": 3268.935307770259,
-     "total_s": 30.591,
-     "cpu_seconds": 349.92,
-     "launch_seconds": 47.8,
+     "input_rows_per_second": 3308.0816434549606,
+     "total_s": 30.229,
+     "cpu_seconds": 339.54,
+     "launch_seconds": 55.6,
      "cgroup_cpu_seconds": null,
      "dir": "/tmp/track-root-ab/results/gpt-oss-20b-data-processing-cpu16/sample/base-5"
     }
    ],
-   "head_rate": 35523.97868561279,
+   "head_rate": 38654.81252415926,
    "head_repeats": [
-    35511.36363636364,
-    35523.97868561279,
-    38226.2996941896,
-    35701.53516601214,
-    32626.42740619902
+    37453.183520599254,
+    38654.81252415926,
+    38343.558282208585,
+    39510.07506914263,
+    40518.63857374392
    ],
-   "head_launch_seconds": 19.7,
-   "head_cpu_share": 0.23897715101749376,
+   "head_launch_seconds": 24.4,
+   "head_cpu_share": 0.339340490797546,
    "head_cgroup_cpu_share": null,
    "head_launches": [
     {
-     "input_rows_per_second": 35511.36363636364,
-     "total_s": 2.816,
-     "cpu_seconds": 10.68,
-     "launch_seconds": 19.4,
+     "input_rows_per_second": 37453.183520599254,
+     "total_s": 2.67,
+     "cpu_seconds": 14.16,
+     "launch_seconds": 26.4,
      "cgroup_cpu_seconds": null,
      "dir": "/tmp/track-root-ab/results/gpt-oss-20b-data-processing-cpu16/sample/head-1"
     },
     {
-     "input_rows_per_second": 35523.97868561279,
-     "total_s": 2.815,
-     "cpu_seconds": 10.45,
-     "launch_seconds": 19.7,
+     "input_rows_per_second": 38654.81252415926,
+     "total_s": 2.587,
+     "cpu_seconds": 13.71,
+     "launch_seconds": 24.4,
      "cgroup_cpu_seconds": null,
      "dir": "/tmp/track-root-ab/results/gpt-oss-20b-data-processing-cpu16/sample/head-2"
     },
     {
-     "input_rows_per_second": 38226.2996941896,
-     "total_s": 2.616,
-     "cpu_seconds": 10.49,
-     "launch_seconds": 19.6,
+     "input_rows_per_second": 38343.558282208585,
+     "total_s": 2.608,
+     "cpu_seconds": 14.16,
+     "launch_seconds": 24.1,
      "cgroup_cpu_seconds": null,
      "dir": "/tmp/track-root-ab/results/gpt-oss-20b-data-processing-cpu16/sample/head-3"
     },
     {
-     "input_rows_per_second": 35701.53516601214,
-     "total_s": 2.801,
-     "cpu_seconds": 10.71,
-     "launch_seconds": 21.2,
+     "input_rows_per_second": 39510.07506914263,
+     "total_s": 2.531,
+     "cpu_seconds": 14.03,
+     "launch_seconds": 24.0,
      "cgroup_cpu_seconds": null,
      "dir": "/tmp/track-root-ab/results/gpt-oss-20b-data-processing-cpu16/sample/head-4"
     },
     {
-     "input_rows_per_second": 32626.42740619902,
-     "total_s": 3.065,
-     "cpu_seconds": 11.89,
-     "launch_seconds": 21.0,
+     "input_rows_per_second": 40518.63857374392,
+     "total_s": 2.468,
+     "cpu_seconds": 13.7,
+     "launch_seconds": 24.8,
      "cgroup_cpu_seconds": null,
      "dir": "/tmp/track-root-ab/results/gpt-oss-20b-data-processing-cpu16/sample/head-5"
     }
    ],
-   "noise_margin": 0.04601775757718739,
+   "noise_margin": 0.06188336139736411,
    "within_noise": false,
-   "speedup": 10.819893428063942,
+   "speedup": 11.734054889833784,
    "checks": {
     "inputs": {
      "pass": true,
@@ -516,25 +516,25 @@
     "cold_launches": {
      "limit": 4.0,
      "base": {
-      "warm_up_s": 30.39,
-      "measured_median_s": 30.458,
-      "ratio": 0.998,
-      "warm_up_launch_s": 47.5
+      "warm_up_s": 30.137,
+      "measured_median_s": 30.356,
+      "ratio": 0.993,
+      "warm_up_launch_s": 53.2
      },
      "head": {
-      "warm_up_s": 2.742,
-      "measured_median_s": 2.815,
-      "ratio": 0.974,
-      "warm_up_launch_s": 19.6
+      "warm_up_s": 2.524,
+      "measured_median_s": 2.587,
+      "ratio": 0.976,
+      "warm_up_launch_s": 25.0
      },
      "problems": [],
      "pass": true
     },
     "whole_launch": {
-     "clock_saved_s": 27.64,
-     "launch_saved_s": 27.9,
-     "needed_s": 10.73,
-     "margin_s": 17.17,
+     "clock_saved_s": 27.77,
+     "launch_saved_s": 28.4,
+     "needed_s": 10.83,
+     "margin_s": 17.57,
      "problems": [],
      "pass": true
     }
@@ -542,14 +542,14 @@
   }
  ],
  "verdict": {
-  "gain": 10.819893428063942,
+  "gain": 11.734054889833784,
   "points_measured": 1,
   "points_outside_noise": 1,
   "points_fit_on_head_only": [],
   "failed": [],
   "pass": true
  },
- "wall_seconds": 448.4,
- "launch_seconds": 405.5,
+ "wall_seconds": 538.2,
+ "launch_seconds": 468.7,
  "launches": 12
 }
