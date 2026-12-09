@@ -275,11 +275,15 @@ width of `input_ids` (`int32`).
 
 For unmodified fast tokenizers on the allowlisted byte-level BPE pipelines (`NFC` or null normalizer, Qwen2, o200k or
 tekken regex split with `ByteLevel`, plain BPE with optional `ignore_merges`; `halo/data/bpe/encoder.py`), the batched
-text path uses a native C++ encoder. On a non-VLM `--mode text` bake with the `hf` backend, `warm_native_bpe_build`
-starts the `g++` build into `$XDG_CACHE_HOME` or `$TMPDIR` while the tokenizer and dataset load, and
-`build_shared_library` collects the result (or compiles lazily on other paths) before verifying parity against the HF
-backend. For a local `.parquet` file under non-VLM `--mode text --pack_sequences` (`bfd` or `bfd_split`, EOS appended, `hf`
-backend, no `--test_size`), `run_dataset_preparation` validates the Parquet schema up front (refusing unconsumed image
+text path uses a native C++ encoder whose sources compile in parallel per translation unit (`g++ -c` then `g++ -shared`,
+keyed by every source/header file, per-unit flags, and compiler version) and parse `backend.to_str()` UTF-8 bytes
+directly in C++ to validate the pipeline, construct the BPE tables, and extract parity-probe tokens (adding Python
+`unicodedata.normalize("NFC", ...)` variants for any non-ASCII normalized added tokens under an `NFC` normalizer). On a
+non-VLM `--mode text` bake with the `hf` backend, `warm_native_bpe_build` starts the parallel build in a per-attempt
+staging directory under `$XDG_CACHE_HOME` or `$TMPDIR` while the tokenizer and dataset load, and `build_shared_library`
+collects the result (or compiles lazily on other paths) before verifying parity against the HF backend. For a local
+`.parquet` file under non-VLM `--mode text --pack_sequences` (`bfd` or `bfd_split`, EOS appended, `hf` backend, no
+`--test_size`), `run_dataset_preparation` validates the Parquet schema up front (refusing unconsumed image
 columns and missing declared columns) and reads the projected columns via PyArrow on a worker thread overlapped with
 tokenizer and native-BPE setup; native-BPE runs stay in memory with a deterministic fingerprint, while unsupported
 tokenizers spill once to a single scratch Arrow file so the forked fused path can memory-map it. Every other input
