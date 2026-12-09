@@ -1,5 +1,5 @@
-[INFO|configuration_utils.py:1035] 2026-12-06 04:33:19,906 >> loading configuration file /tmp/track-hf-head/hub/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9/config.json
-[INFO|configuration_utils.py:1109] 2026-12-06 04:33:19,907 >> Model config NemotronHConfig {
+[INFO|configuration_utils.py:1035] 2026-12-09 02:15:38,070 >> loading configuration file /tmp/track-hf-head/hub/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9/config.json
+[INFO|configuration_utils.py:1109] 2026-12-09 02:15:38,072 >> Model config NemotronHConfig {
   "architectures": [
     "NemotronHForCausalLM"
   ],
@@ -127,21 +127,21 @@
   "vocab_size": 131072
 }
 
-2026-12-06 04:33:19,908 INFO ============================================================
-2026-12-06 04:33:19,908 INFO Dataset Preprocessing (Text SFT)
-2026-12-06 04:33:19,908 INFO ============================================================
-2026-12-06 04:33:19,908 INFO Input: /tmp/track-root-ab/results/nemotron-3.5-lightning-data-processing-cpu16/sample/head-4/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
-2026-12-06 04:33:19,908 INFO Output: /tmp/track-root-ab/results/nemotron-3.5-lightning-data-processing-cpu16/sample/head-4/output/prepared (type: local)
-2026-12-06 04:33:19,908 INFO Model: /tmp/track-hf-head/hub/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9
-2026-12-06 04:33:19,908 INFO Max length: 4096
-2026-12-06 04:33:19,908 INFO Pack sequences: True
-2026-12-06 04:33:19,908 INFO Num shards: 1
-2026-12-06 04:33:19,908 INFO ============================================================
-2026-12-06 04:33:19,914 INFO Loading dataset from /tmp/track-root-ab/results/nemotron-3.5-lightning-data-processing-cpu16/sample/head-4/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
-2026-12-06 04:33:19,914 INFO Loading dataset from local file: /tmp/track-root-ab/results/nemotron-3.5-lightning-data-processing-cpu16/sample/head-4/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
-2026-12-06 04:33:19,916 INFO Loading tokenizer from /tmp/track-hf-head/hub/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9
-[INFO|configuration_utils.py:1035] 2026-12-06 04:33:19,917 >> loading configuration file /tmp/track-hf-head/hub/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9/config.json
-[INFO|configuration_utils.py:1109] 2026-12-06 04:33:19,918 >> Model config NemotronHConfig {
+2026-12-09 02:15:38,073 INFO ============================================================
+2026-12-09 02:15:38,073 INFO Dataset Preprocessing (Text SFT)
+2026-12-09 02:15:38,073 INFO ============================================================
+2026-12-09 02:15:38,073 INFO Input: /tmp/track-root-ab/results/nemotron-3.5-lightning-data-processing-cpu16/sample/head-2/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
+2026-12-09 02:15:38,073 INFO Output: /tmp/track-root-ab/results/nemotron-3.5-lightning-data-processing-cpu16/sample/head-2/output/prepared (type: local)
+2026-12-09 02:15:38,073 INFO Model: /tmp/track-hf-head/hub/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9
+2026-12-09 02:15:38,073 INFO Max length: 4096
+2026-12-09 02:15:38,073 INFO Pack sequences: True
+2026-12-09 02:15:38,073 INFO Num shards: 1
+2026-12-09 02:15:38,073 INFO ============================================================
+2026-12-09 02:15:38,087 INFO Loading dataset from /tmp/track-root-ab/results/nemotron-3.5-lightning-data-processing-cpu16/sample/head-2/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
+2026-12-09 02:15:38,087 INFO Loading dataset from local file: /tmp/track-root-ab/results/nemotron-3.5-lightning-data-processing-cpu16/sample/head-2/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
+2026-12-09 02:15:38,089 INFO Loading tokenizer from /tmp/track-hf-head/hub/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9
+[INFO|configuration_utils.py:1035] 2026-12-09 02:15:38,091 >> loading configuration file /tmp/track-hf-head/hub/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9/config.json
+[INFO|configuration_utils.py:1109] 2026-12-09 02:15:38,092 >> Model config NemotronHConfig {
   "architectures": [
     "NemotronHForCausalLM"
   ],
@@ -269,38 +269,38 @@
   "vocab_size": 131072
 }
 
-2026-12-06 04:33:20,678 INFO Tokenizer vocab size: 131072
-2026-12-06 04:33:20,679 INFO Pad token: <|im_end|>
-2026-12-06 04:33:20,680 INFO EOS token: <|im_end|>
-2026-12-06 04:33:21,169 INFO Compiled native BPE shared library (overlapped; waited 0.00s).
-2026-12-06 04:33:21,199 INFO Using native BPE encoder for /tmp/track-hf-head/hub/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9 (ready in 0.41s).
-2026-12-06 04:33:21,199 INFO No test split, using entire dataset as train
-2026-12-06 04:33:21,200 INFO   train: 100000 examples
-2026-12-06 04:33:21,200 INFO     columns: ['text']
-2026-12-06 04:33:21,200 INFO Processing dataset into /tmp/track-root-ab/results/nemotron-3.5-lightning-data-processing-cpu16/sample/head-4/output/prepared.halo-staging
-2026-12-06 04:33:21,215 INFO Tokenizing and packing train split (100000 examples)...
-2026-12-06 04:33:21,279 INFO [map operation (tokenizing and packing train)] Main (rank 0)...
-2026-12-06 04:33:21,753 INFO [map operation (tokenizing and packing train)] Main (rank 0) completed
-2026-12-06 04:33:21,754 INFO Filtered out 0/100000 examples (0.0%) rejected during tokenization of 'train' (rows over max_length=4096)
+2026-12-09 02:15:38,718 INFO Tokenizer vocab size: 131072
+2026-12-09 02:15:38,720 INFO Pad token: <|im_end|>
+2026-12-09 02:15:38,722 INFO EOS token: <|im_end|>
+2026-12-09 02:15:38,885 INFO Compiled native BPE shared library (overlapped; waited 0.05s).
+2026-12-09 02:15:38,940 INFO Using native BPE encoder for /tmp/track-hf-head/hub/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9 (ready in 0.11s).
+2026-12-09 02:15:39,014 INFO No test split, using entire dataset as train
+2026-12-09 02:15:39,014 INFO   train: 100000 examples
+2026-12-09 02:15:39,014 INFO     columns: ['text']
+2026-12-09 02:15:39,014 INFO Processing dataset into /tmp/track-root-ab/results/nemotron-3.5-lightning-data-processing-cpu16/sample/head-2/output/prepared.halo-staging
+2026-12-09 02:15:39,027 INFO Tokenizing and packing train split (100000 examples)...
+2026-12-09 02:15:39,076 INFO [map operation (tokenizing and packing train)] Main (rank 0)...
+2026-12-09 02:15:39,534 INFO [map operation (tokenizing and packing train)] Main (rank 0) completed
+2026-12-09 02:15:39,535 INFO Filtered out 0/100000 examples (0.0%) rejected during tokenization of 'train' (rows over max_length=4096)
 
 Saving the dataset (0/1 shards):   0%|          | 0/22345 [00:00<?, ? examples/s]
-Saving the dataset (0/1 shards):  85%|████████▌ | 19000/22345 [00:00<00:00, 177011.02 examples/s]
-Saving the dataset (1/1 shards): 100%|██████████| 22345/22345 [00:00<00:00, 177011.02 examples/s]
-Saving the dataset (1/1 shards): 100%|██████████| 22345/22345 [00:00<00:00, 177525.45 examples/s]
-2026-12-06 04:33:21,883 INFO Saved metadata to /tmp/track-root-ab/results/nemotron-3.5-lightning-data-processing-cpu16/sample/head-4/output/prepared.halo-staging/metadata.json
-2026-12-06 04:33:21,885 INFO ============================================================
-2026-12-06 04:33:21,885 INFO Preprocessing Complete
-2026-12-06 04:33:21,885 INFO ============================================================
-2026-12-06 04:33:21,885 INFO Train examples: 22345
-2026-12-06 04:33:21,885 INFO Test examples: 0
-2026-12-06 04:33:21,885 INFO Num shards: 1
-2026-12-06 04:33:21,885 INFO Packed: True
-2026-12-06 04:33:21,885 INFO ============================================================
-2026-12-06 04:33:21,885 INFO Saved to /tmp/track-root-ab/results/nemotron-3.5-lightning-data-processing-cpu16/sample/head-4/output/prepared
-2026-12-06 04:33:21,886 INFO Done!
-2026-12-06 04:33:23,150 INFO Loading tokenizer from /tmp/track-hf-head/hub/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9
-[INFO|configuration_utils.py:1035] 2026-12-06 04:33:23,150 >> loading configuration file /tmp/track-hf-head/hub/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9/config.json
-[INFO|configuration_utils.py:1109] 2026-12-06 04:33:23,152 >> Model config NemotronHConfig {
+Saving the dataset (0/1 shards): 100%|██████████| 22345/22345 [00:00<00:00, 212033.86 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 22345/22345 [00:00<00:00, 212033.86 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 22345/22345 [00:00<00:00, 211325.32 examples/s]
+2026-12-09 02:15:39,643 INFO Saved metadata to /tmp/track-root-ab/results/nemotron-3.5-lightning-data-processing-cpu16/sample/head-2/output/prepared.halo-staging/metadata.json
+2026-12-09 02:15:39,645 INFO ============================================================
+2026-12-09 02:15:39,645 INFO Preprocessing Complete
+2026-12-09 02:15:39,645 INFO ============================================================
+2026-12-09 02:15:39,645 INFO Train examples: 22345
+2026-12-09 02:15:39,645 INFO Test examples: 0
+2026-12-09 02:15:39,645 INFO Num shards: 1
+2026-12-09 02:15:39,645 INFO Packed: True
+2026-12-09 02:15:39,645 INFO ============================================================
+2026-12-09 02:15:39,645 INFO Saved to /tmp/track-root-ab/results/nemotron-3.5-lightning-data-processing-cpu16/sample/head-2/output/prepared
+2026-12-09 02:15:39,645 INFO Done!
+2026-12-09 02:15:40,586 INFO Loading tokenizer from /tmp/track-hf-head/hub/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9
+[INFO|configuration_utils.py:1035] 2026-12-09 02:15:40,586 >> loading configuration file /tmp/track-hf-head/hub/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9/config.json
+[INFO|configuration_utils.py:1109] 2026-12-09 02:15:40,587 >> Model config NemotronHConfig {
   "architectures": [
     "NemotronHForCausalLM"
   ],
@@ -428,7 +428,7 @@ Saving the dataset (1/1 shards): 100%|██████████| 22345/2234
   "vocab_size": 131072
 }
 
-2026-12-06 04:33:23,628 INFO Tokenizer vocab size: 131072
-2026-12-06 04:33:23,628 INFO Pad token: <|im_end|>
-2026-12-06 04:33:23,629 INFO EOS token: <|im_end|>
-[preparation] RESULT {"input_rows_per_second": 48732.943469785576, "content_sha256": "5e066c2e6325bb9d74d66313037e484b999a13a1860f718d45a9566c72d66486", "workers": 16}
+2026-12-09 02:15:41,006 INFO Tokenizer vocab size: 131072
+2026-12-09 02:15:41,007 INFO Pad token: <|im_end|>
+2026-12-09 02:15:41,007 INFO EOS token: <|im_end|>
+[preparation] RESULT {"input_rows_per_second": 61387.354205033764, "content_sha256": "5e066c2e6325bb9d74d66313037e484b999a13a1860f718d45a9566c72d66486", "workers": 16}
