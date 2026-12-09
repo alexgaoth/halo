@@ -1,6 +1,7 @@
-"""Bake-scoped memo for expensive tokenizer reads (``backend.to_str()`` and ``len(tokenizer)``)."""
+"""Bake-scoped memo for expensive tokenizer reads (``backend.to_str()``, its UTF-8/sha256, and ``len(tokenizer)``)."""
 
 import contextlib
+import hashlib
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from typing import Any
@@ -25,7 +26,7 @@ def _memoized(kind: str, obj: Any, read: Callable[[Any], Any]) -> Any:
 
 @contextlib.contextmanager
 def tokenizer_memo_scope() -> Iterator[None]:
-    """Reuse ``backend.to_str()`` and ``len(tokenizer)`` per object within a block where tokenizers are immutable."""
+    """Reuse ``backend.to_str()``, its UTF-8/sha256, and ``len(tokenizer)`` per object within a block."""
     token = _active_memo.set({})
     try:
         yield
@@ -35,6 +36,16 @@ def tokenizer_memo_scope() -> Iterator[None]:
 
 def tokenizer_backend_str(backend: Any) -> str:
     return _memoized("to_str", backend, lambda b: b.to_str())
+
+
+def _read_backend_utf8_and_sha256(backend: Any) -> tuple[bytes, str]:
+    raw = tokenizer_backend_str(backend).encode("utf-8")
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+def tokenizer_backend_utf8_and_sha256(backend: Any) -> tuple[bytes, str]:
+    """Return ``(utf8_bytes, sha256_hexdigest)`` of ``backend.to_str()``, memoized per scope."""
+    return _memoized("utf8_sha256", backend, _read_backend_utf8_and_sha256)
 
 
 def tokenizer_length(tokenizer: Any) -> int:

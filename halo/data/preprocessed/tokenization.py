@@ -12,6 +12,7 @@ from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
 from transformers import AutoConfig, PreTrainedTokenizer
 
+from halo.data.bpe.encoder import Encoder, resolve_cached_encoder, resolve_cached_encoder_key
 from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
     PADDED_SPAN_POLICY,
@@ -27,6 +28,7 @@ from halo.data.pipeline.coordinated_map import (
     coordinated_map_and_pack,
     resolve_map_num_proc,
     supports_fused_text_pack,
+    supports_native_fused_text_pack,
 )
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
@@ -299,17 +301,31 @@ def tokenize_dataset(
     return tokenized
 
 
+def _find_native_fused_encoder(tokenizer: PreTrainedTokenizer, config: PreprocessingConfig) -> Encoder | None:
+    if config.tokenizer_backend == "gigatoken":
+        return None
+    encoder_key = resolve_cached_encoder_key(tokenizer)
+    if encoder_key is None:
+        return None
+    return resolve_cached_encoder(encoder_key, tokenizer)
+
+
 def uses_fused_text_pack(dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig) -> bool:
-    """Whether ``dataset`` qualifies for single-pool fused raw-text tokenization and packing."""
-    return (
+    """Whether ``dataset`` qualifies for fused raw-text tokenization and packing (in-process native or forked)."""
+    if not (
         not config.is_vlm
         and config.mode == "text"
         and config.pack_sequences
         and config.append_eos
         and tokenizer.eos_token_id is not None
-        and supports_fused_text_pack(
-            dataset, config.text_field, resolve_map_num_proc(config.num_proc), config.packing_strategy
-        )
+    ):
+        return False
+    num_proc = resolve_map_num_proc(config.num_proc)
+    if supports_fused_text_pack(dataset, config.text_field, num_proc, config.packing_strategy):
+        return True
+    return (
+        supports_native_fused_text_pack(dataset, config.text_field, config.packing_strategy)
+        and _find_native_fused_encoder(tokenizer, config) is not None
     )
 
 
@@ -319,12 +335,19 @@ def tokenize_and_pack_text_dataset(
     config: PreprocessingConfig,
     split_name: str = "train",
 ) -> Dataset:
-    """Tokenize and pack a raw-text split in one byte-balanced worker pool (``add_eos=True`` guarantees the
-    parent's non-null, non-empty string mask equals the kept tokenized rows)."""
+    """Tokenize and pack a raw-text split in one pass (in-process threads for native BPE encoders, else a
+    byte-balanced worker pool; ``add_eos=True`` guarantees the parent's kept-row mask matches tokenized rows)."""
     reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
     logger.info(f"Tokenizing and packing {split_name} split ({len(dataset)} examples)...")
     original_len = len(dataset)
+    native_encoder = (
+        _find_native_fused_encoder(tokenizer, config)
+        if config.append_eos
+        and tokenizer.eos_token_id is not None
+        and supports_native_fused_text_pack(dataset, config.text_field, config.packing_strategy)
+        else None
+    )
     packed, kept_len = coordinated_map_and_pack(
         dataset,
         _row_processor(config, tokenizer, None),
@@ -333,6 +356,8 @@ def tokenize_and_pack_text_dataset(
         strategy=config.packing_strategy,
         desc=f"tokenizing and packing {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
+        native_encoder=native_encoder,
+        eos_id=tokenizer.eos_token_id,
         remove_columns=list(dataset.column_names),
         batched=True,
         features=_TEXT_PACKED_FEATURES,

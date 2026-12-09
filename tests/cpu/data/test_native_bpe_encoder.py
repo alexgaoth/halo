@@ -11,9 +11,11 @@ import json
 import logging
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 
+import numpy as np
 import pyarrow as pa
 import pytest
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
@@ -305,14 +307,35 @@ def test_shared_predicate_rejects_custom_encode_plus_and_split_special_tokens(sy
     assert any("Native BPE encoder unsupported" in rec.message for rec in caplog.records)
 
 
+def _create_from_json_bytes(raw: bytes) -> tuple[int | None, bytes | None, str]:
+    """Call ``halo_bpe_create_from_json`` directly and return ``(handle, meta_bytes, err_reason)``."""
+    lib = load_shared_library()
+    arr = np.frombuffer(raw, dtype=np.uint8)
+    c_json = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if len(arr) else None
+    meta_ptr = ctypes.POINTER(ctypes.c_uint8)()
+    meta_len = ctypes.c_uint32(0)
+    err_buf = ctypes.create_string_buffer(512)
+    handle = lib.halo_bpe_create_from_json(
+        c_json, len(raw), ctypes.byref(meta_ptr), ctypes.byref(meta_len), err_buf, 512
+    )
+    if not handle:
+        return None, None, err_buf.value.decode("utf-8", errors="replace")
+    try:
+        addr = ctypes.cast(meta_ptr, ctypes.c_void_p).value
+        meta = ctypes.string_at(addr, meta_len.value) if addr else b""
+    finally:
+        lib.halo_bpe_free(meta_ptr)
+    return handle, meta, ""
+
+
 @pytest.mark.parametrize("bad_merge", [["", "a"], ["a", ""], " a", "a "])
 def test_empty_merge_half_rejected(synthetic_qwen2_tokenizer, bad_merge):
-    cfg = bpe_encoder.json.loads(synthetic_qwen2_tokenizer.backend_tokenizer.to_str())
+    cfg = json.loads(synthetic_qwen2_tokenizer.backend_tokenizer.to_str())
     cfg["model"]["vocab"][""] = len(cfg["model"]["vocab"])
     cfg["model"]["merges"] = [bad_merge, *cfg["model"]["merges"]]
-    parsed = bpe_encoder._parse_tables(cfg)
-    assert isinstance(parsed, str)
-    assert "empty BPE merge half" in parsed
+    handle, _, reason = _create_from_json_bytes(json.dumps(cfg).encode("utf-8"))
+    assert handle is None
+    assert "empty BPE merge half" in reason
 
 
 def test_encode_batch_oom_or_error_raises_clearly(synthetic_qwen2_tokenizer, monkeypatch):
@@ -362,16 +385,24 @@ def test_build_cache_hits_and_concurrent_lock(tmp_path, monkeypatch):
     so_path = paths[0]
     assert so_path.is_file()
     assert not list(cache_dir.glob("*.tmp.so"))
+    assert not list(cache_dir.glob(".bpe_build_*"))
 
     # Warm hit must not invoke g++.
     orig_run = subprocess.run
+    orig_popen = subprocess.Popen
 
-    def _forbid_compile(cmd, *args, **kwargs):
-        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "g++" and "-shared" in cmd:
+    def _forbid_compile_run(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "g++":
             raise AssertionError("g++ should not run on a warm build cache")
         return orig_run(cmd, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", _forbid_compile)
+    def _forbid_compile_popen(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "g++":
+            raise AssertionError("g++ should not run on a warm build cache")
+        return orig_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _forbid_compile_run)
+    monkeypatch.setattr(subprocess, "Popen", _forbid_compile_popen)
     assert build_shared_library(cache_dir) == so_path
 
     # Fallback to TMPDIR when XDG_CACHE_HOME is unset.
@@ -522,8 +553,8 @@ def test_ignore_merges_prefers_direct_vocab_before_merges_and_2byte_fast_path():
 def test_malformed_ignore_merges_rejected(synthetic_qwen2_tokenizer):
     cfg = json.loads(synthetic_qwen2_tokenizer.backend_tokenizer.to_str())
     cfg["model"]["ignore_merges"] = "yes"
-    reason = bpe_encoder._find_unsupported_pipeline_reason(cfg)
-    assert reason is not None
+    handle, _, reason = _create_from_json_bytes(json.dumps(cfg).encode("utf-8"))
+    assert handle is None
     assert "ignore_merges" in reason
 
 
@@ -559,13 +590,13 @@ def test_warm_native_bpe_build_overlaps_and_matches_cold(tmp_path, caplog):
     with caplog.at_level(logging.INFO, logger="halo.data.bpe.encoder"), warm_native_bpe_build(warm_dir):
         handle = bpe_encoder._warm_build
         assert handle is not None
-        handle[0].wait(timeout=30)
+        handle.wait()
         t1 = time.perf_counter()
         warm_so = build_shared_library(warm_dir)
         wait_s = time.perf_counter() - t1
 
     assert warm_so.name == cold_so.name and warm_so.is_file()
-    assert not list(warm_dir.glob("*.tmp.so")) and bpe_encoder._warm_build is None
+    assert not list(warm_dir.glob(".bpe_build_*")) and bpe_encoder._warm_build is None
     assert wait_s < cold_s * 0.5, f"expected overlapped wait ({wait_s:.3f}s) << cold build ({cold_s:.3f}s)"
     assert any("overlapped" in rec.message and "waited" in rec.message for rec in caplog.records)
     assert load_shared_library(warm_dir) is not None
@@ -576,24 +607,34 @@ def test_warm_native_bpe_build_unused_cleans_child_and_temp(tmp_path):
     with warm_native_bpe_build(cache_dir):
         handle = bpe_encoder._warm_build
         assert handle is not None
-        proc, tmp_so, _, _ = handle
+        stage_dir = handle.stage_dir
+        assert stage_dir is not None and stage_dir.is_dir()
+        procs = list(handle.procs)
+        assert len(procs) == len(bpe_encoder._TRANSLATION_UNITS)
 
-    assert proc.poll() is not None
-    with pytest.raises(ProcessLookupError):
-        os.kill(proc.pid, 0)
-    assert not tmp_so.exists() and not list(cache_dir.glob("*.so"))
+    all_procs = list(handle.procs)
+    for proc in all_procs:
+        assert proc.poll() is not None
+        with pytest.raises(ProcessLookupError):
+            os.kill(proc.pid, 0)
+    assert not stage_dir.exists()
+    assert not list(cache_dir.glob(".bpe_build_*"))
+    assert not list(cache_dir.glob("*.so"))
     assert bpe_encoder._warm_build is None
 
 
 def test_warm_native_bpe_build_failing_compile_raises_with_stderr(tmp_path, monkeypatch):
     cache_dir = tmp_path / "broken"
-    monkeypatch.setattr(bpe_encoder, "_COMPILE_FLAGS", ("-O3", "-std=c++17", "-shared", "-fPIC", "-fhalo-bad-flag"))
+    bad_tus = tuple((src, (*flags, "-fhalo-bad-flag")) for src, flags in bpe_encoder._TRANSLATION_UNITS)
+    monkeypatch.setattr(bpe_encoder, "_TRANSLATION_UNITS", bad_tus)
     with warm_native_bpe_build(cache_dir):
         assert bpe_encoder._warm_build is not None
         with pytest.raises(NativeBuildError, match="fhalo-bad-flag"):
             build_shared_library(cache_dir)
 
-    assert not list(cache_dir.glob("*.so")) and bpe_encoder._warm_build is None
+    assert not list(cache_dir.glob("*.so"))
+    assert not list(cache_dir.glob(".bpe_build_*"))
+    assert bpe_encoder._warm_build is None
 
 
 def _reference_arrow_rows(
@@ -975,6 +1016,613 @@ def test_nfc_and_non_nfc_added_tokens_route_to_hf(nfc_parity_tokenizer):
             unnorm_post = ["alpha <unnorm_e\u0301> beta"]
             _assert_batch_and_arrow_parity(tok, enc, unnorm_post, expected_hf_fallbacks=1)
             assert tok.convert_tokens_to_ids(unnorm_nfc) not in enc.encode_batch(unnorm_post)[0]
+    finally:
+        enc.close()
+
+
+def _oracle_gpt2_tables() -> tuple[tuple[str, ...], dict[int, int]]:
+    direct = (
+        list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    chars = list(direct)
+    extra = 0
+    direct_set = set(direct)
+    for byte in range(256):
+        if byte not in direct_set:
+            direct.append(byte)
+            chars.append(256 + extra)
+            extra += 1
+    b2u = [""] * 256
+    for byte, cp in zip(direct, chars, strict=True):
+        b2u[byte] = chr(cp)
+    to_latin1 = {cp: 0x200 for cp in range(256)}
+    for byte, ch in enumerate(b2u):
+        to_latin1[ord(ch)] = byte
+    return tuple(b2u), to_latin1
+
+
+def test_cpp_json_builder_encode_equivalence_synthetic_and_nfc_added():
+    """C++ JSON builder matches HF encoding and fallback routing across patterns, merge forms, ignore_merges, and NFC added tokens."""
+    b2u, _ = _oracle_gpt2_tables()
+    cases = [
+        ("qwen2-nfc-list-merges", QWEN2_PATTERN, True, False, True),
+        ("o200k-ignore-str-merges", O200K_PATTERN, False, True, False),
+        ("o200k-no-ignore", O200K_PATTERN, False, False, True),
+        ("tekken-nfc-ignore", TEKKEN_PATTERN, True, True, False),
+    ]
+    for label, pattern, use_nfc, ignore_merges, list_merges in cases:
+        tok = _make_qwen2_tokenizer(use_nfc=use_nfc, pattern=pattern)
+        tok.add_tokens(
+            [
+                AddedToken("cafe\u0301", normalized=True),
+                AddedToken("<raw_e\u0301>", normalized=False),
+                AddedToken("dup_tok", normalized=True),
+                AddedToken("dup_tok", normalized=False),
+            ]
+        )
+        cfg = json.loads(tok.backend_tokenizer.to_str())
+        cfg["model"]["ignore_merges"] = ignore_merges
+        # Include a non-ByteLevel key plus 2-byte and 3-byte ByteLevel keys not built by merges so ignore_merges
+        # direct-vocab lookup (including the 2-byte fast path) is exercised directly against HF.
+        next_id = max(cfg["model"]["vocab"].values()) + 1
+        two_byte_key = f"{b2u[0x20]}z"
+        cfg["model"]["vocab"]["<|non_bytelevel_Ω|>"] = next_id
+        cfg["model"]["vocab"][two_byte_key] = next_id + 1
+        cfg["model"]["vocab"][f"{b2u[0x20]}xy"] = next_id + 2
+        if list_merges:
+            cfg["model"]["merges"] = [m.split(" ") if isinstance(m, str) else m for m in cfg["model"]["merges"]]
+        else:
+            cfg["model"]["merges"] = [" ".join(m) if isinstance(m, list) else m for m in cfg["model"]["merges"]]
+
+        mut_tok = PreTrainedTokenizerFast(tokenizer_object=Tokenizer.from_str(json.dumps(cfg)))
+        enc = try_build(mut_tok)
+        assert isinstance(enc, Encoder), label
+        try:
+            clean_docs = ["The quick brown fox 12345", " z", " xy", "alpha beta gamma"]
+            expected_clean = [
+                e.ids for e in mut_tok.backend_tokenizer.encode_batch_fast(clean_docs, add_special_tokens=False)
+            ]
+            enc.reset_stats()
+            got_clean = enc.encode_batch(clean_docs)
+            assert got_clean == expected_clean, label
+            assert enc.fallback_docs == 0, label
+            if ignore_merges:
+                assert got_clean[1] == [next_id + 1], label
+
+            added_docs = ["alpha <raw_e\u0301> beta", "alpha dup_tok beta", "alpha cafe\u0301 beta"]
+            if use_nfc:
+                added_docs.append("alpha caf\u00e9 beta")
+            expected_added = [
+                e.ids for e in mut_tok.backend_tokenizer.encode_batch_fast(added_docs, add_special_tokens=False)
+            ]
+            enc.reset_stats()
+            assert enc.encode_batch(added_docs) == expected_added, label
+            assert enc.fallback_docs == len(added_docs), label
+        finally:
+            enc.close()
+
+
+@pytest.mark.parametrize(
+    "repo",
+    ["Qwen/Qwen2.5-0.5B-Instruct", "Qwen/Qwen3-4B-Instruct-2507", "openai/gpt-oss-20b"],
+)
+def test_cpp_json_builder_encode_equivalence_cached_real_tokenizers(repo):
+    try:
+        tok = AutoTokenizer.from_pretrained(repo, local_files_only=True)
+    except Exception as exc:
+        pytest.skip(f"{repo} not in local cache: {exc}")
+    enc = try_build(tok)
+    assert isinstance(enc, Encoder)
+    try:
+        clean_docs = [
+            "The quick brown fox jumps over the lazy dog. 12345",
+            " a an in on to of is it by at we he",
+            "def f(x):\n    return x * 2 + 1  # ok\n",
+            "Ünïcodé — em—dashes… 日本語 한국어 🚀",
+        ]
+        expected = [e.ids for e in tok.backend_tokenizer.encode_batch_fast(clean_docs, add_special_tokens=False)]
+        enc.reset_stats()
+        assert enc.encode_batch(clean_docs) == expected
+        assert enc.fallback_docs == 0
+
+        if tok.eos_token:
+            special_docs = [f"prefix {tok.eos_token} suffix"]
+            exp_sp = [e.ids for e in tok.backend_tokenizer.encode_batch_fast(special_docs, add_special_tokens=False)]
+            enc.reset_stats()
+            assert enc.encode_batch(special_docs) == exp_sp
+            assert enc.fallback_docs == 1
+    finally:
+        enc.close()
+
+
+def test_cpp_json_builder_surrogates_embedded_nul_key_order_and_probes(synthetic_qwen2_tokenizer):
+    """Valid UTF-16 surrogate pairs, embedded NUL, reversed model key order, and <=8 probes encode identically to HF."""
+    b2u, _ = _oracle_gpt2_tables()
+    lib = load_shared_library()
+    cfg = json.loads(synthetic_qwen2_tokenizer.backend_tokenizer.to_str())
+    next_id = max(cfg["model"]["vocab"].values()) + 1
+    two_byte_key = f"{b2u[0x20]}z"
+    cfg["model"]["vocab"][two_byte_key] = next_id
+    added = [
+        {
+            "id": next_id + 1 + i,
+            "content": f"<tok_{i}>",
+            "single_word": False,
+            "lstrip": False,
+            "rstrip": False,
+            "normalized": False,
+            "special": False,
+        }
+        for i in range(10)
+    ]
+    added[0]["content"] = "rocket\U0001f680"
+    added[1]["content"] = "nul\x00tail"
+    cfg["added_tokens"] = added
+    # Reorder model so merges and ignore_merges precede vocab, and put model before pre_tokenizer.
+    reordered_cfg = {
+        "model": {
+            "merges": cfg["model"]["merges"],
+            "ignore_merges": True,
+            "type": cfg["model"]["type"],
+            "vocab": cfg["model"]["vocab"],
+        },
+        "added_tokens": cfg["added_tokens"],
+        "pre_tokenizer": cfg["pre_tokenizer"],
+        "normalizer": cfg["normalizer"],
+        "padding": None,
+        "truncation": None,
+    }
+    # ensure_ascii=True forces \uD83D\uDE80 surrogate pair and \u0000 escape in the JSON bytes.
+    raw = json.dumps(reordered_cfg, ensure_ascii=True).encode("utf-8")
+    assert rb"\ud83d\ude80" in raw and rb"\u0000" in raw
+    handle, meta, reason = _create_from_json_bytes(raw)
+    assert handle is not None, reason
+    mut_tok = PreTrainedTokenizerFast(tokenizer_object=Tokenizer.from_str(raw.decode("utf-8")))
+    enc = Encoder(mut_tok.backend_tokenizer, lib, handle)
+    try:
+        _has_nfc, probes, _nfc_cands = bpe_encoder._unpack_json_meta(meta)
+        assert len(probes) == 8
+        assert probes[0] == "rocket\U0001f680"
+        assert probes[1] == "nul\x00tail"
+        docs = ["The quick brown fox", " z", "alpha rocket\U0001f680 beta", "alpha nul\x00tail beta"]
+        expected = [e.ids for e in mut_tok.backend_tokenizer.encode_batch_fast(docs, add_special_tokens=False)]
+        enc.reset_stats()
+        got = enc.encode_batch(docs)
+        assert got == expected
+        assert got[1] == [next_id]
+        assert enc.fallback_docs == 2
+    finally:
+        enc.close()
+
+
+def test_build_shared_library_cache_hit_aborts_matching_warm_build(tmp_path):
+    """If target_so appears while a warm build runs, build_shared_library detaches and aborts it immediately."""
+    _, target_so, _, _ = bpe_encoder._resolve_build_target(tmp_path)
+    with warm_native_bpe_build(cache_dir=tmp_path):
+        pending = bpe_encoder._warm_build
+        assert pending is not None
+        stage_dir = pending.stage_dir
+        assert stage_dir is not None
+        target_so.write_bytes(b"fake-so")
+        got = build_shared_library(cache_dir=tmp_path)
+        assert got == target_so
+        assert bpe_encoder._warm_build is None
+        assert all(p.poll() is not None for p in pending.procs)
+        assert not stage_dir.exists()
+
+
+def test_build_shared_library_aborts_pending_on_exception(tmp_path, monkeypatch):
+    """An exception during finish() still aborts all g++ children and removes the staging directory."""
+    aborted: list[bpe_encoder._PendingBuild] = []
+    orig_abort = bpe_encoder._PendingBuild.abort
+
+    def _spy_abort(self):
+        aborted.append(self)
+        return orig_abort(self)
+
+    def _boom(self):
+        raise KeyboardInterrupt("simulated interrupt")
+
+    monkeypatch.setattr(bpe_encoder._PendingBuild, "finish", _boom)
+    monkeypatch.setattr(bpe_encoder._PendingBuild, "abort", _spy_abort)
+    with pytest.raises(KeyboardInterrupt):
+        build_shared_library(cache_dir=tmp_path)
+    assert len(aborted) == 1
+    assert all(p.poll() is not None for p in aborted[0].procs)
+    assert aborted[0].stage_dir is not None and not aborted[0].stage_dir.exists()
+
+
+def test_pending_build_start_cleans_up_on_thread_start_failure(tmp_path, monkeypatch):
+    """If the build thread fails to start, already-spawned g++ processes are reaped and stage_dir removed."""
+    target_dir, target_so, digest, src_dir = bpe_encoder._resolve_build_target(tmp_path)
+    pending = bpe_encoder._PendingBuild(src_dir, target_dir, target_so, digest)
+
+    def _fail_thread_start(self):
+        raise RuntimeError("cannot start thread")
+
+    monkeypatch.setattr(threading.Thread, "start", _fail_thread_start)
+    with pytest.raises(RuntimeError, match="cannot start thread"):
+        pending.start()
+    assert pending.procs
+    assert all(p.poll() is not None for p in pending.procs)
+    assert pending.stage_dir is not None and not pending.stage_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "bad_raw",
+    [
+        b"",
+        b"{",
+        b'{"a": 1} trailing',
+        b'{"a": "\\q"}',
+        b'{"a": "raw\nnewline"}',
+        b'{"a": "\\uD800"}',
+        b'{"a": "\\uDC00"}',
+        b'{"a": "\\uD800\\u0041"}',
+    ],
+)
+def test_cpp_json_builder_rejects_malformed_json(bad_raw):
+    handle, _, reason = _create_from_json_bytes(bad_raw)
+    assert handle is None
+    assert reason
+
+
+def test_cpp_json_builder_rejects_strict_schema_and_vocab_errors(synthetic_qwen2_tokenizer):
+    base = json.loads(synthetic_qwen2_tokenizer.backend_tokenizer.to_str())
+
+    def _mut(fn):
+        c = copy.deepcopy(base)
+        fn(c)
+        return json.dumps(c).encode("utf-8")
+
+    bad_payloads = [
+        _mut(lambda c: c.update({"normalizer": {"type": "NFC", "extra": 1}})),
+        _mut(lambda c: c["pre_tokenizer"]["pretokenizers"][0]["pattern"].update({"extra": 1})),
+        _mut(lambda c: c["pre_tokenizer"]["pretokenizers"][0].update({"invert": 0})),
+        _mut(lambda c: c["pre_tokenizer"]["pretokenizers"][1].update({"add_prefix_space": 0})),
+        _mut(lambda c: c["pre_tokenizer"]["pretokenizers"][1].update({"use_regex": 0})),
+        _mut(lambda c: c["model"].update({"byte_fallback": None})),
+        _mut(lambda c: c["model"]["vocab"].pop("a")),
+        _mut(lambda c: c["model"]["vocab"].update({"bad_neg": -1})),
+        _mut(lambda c: c["model"]["vocab"].update({"bad_big": 2**31})),
+        _mut(lambda c: c["model"]["vocab"].update({"bad_float": 1.5})),
+        _mut(lambda c: c["model"]["merges"].insert(0, "a b c")),
+        _mut(lambda c: c["model"]["merges"].insert(0, ["nonexistent_tok_x", "a"])),
+        _mut(lambda c: c.update({"added_tokens": [{"content": ""}]})),
+        _mut(lambda c: c.update({"added_tokens": "not-a-list"})),
+    ]
+    for payload in bad_payloads:
+        handle, _, reason = _create_from_json_bytes(payload)
+        assert handle is None, payload[:120]
+        assert reason
+
+
+def test_build_hash_changes_on_any_source_or_flag_and_warm_cold_no_collision(tmp_path, monkeypatch):
+    cache_dir = tmp_path / "hash_cache"
+    _, base_so, base_digest, _ = bpe_encoder._resolve_build_target(cache_dir)
+
+    # Changing a single TU flag changes the content hash.
+    tweak_tus = list(bpe_encoder._TRANSLATION_UNITS)
+    src0, flags0 = tweak_tus[0]
+    tweak_tus[0] = (src0, (*flags0, "-fno-math-errno"))
+    with monkeypatch.context() as mp:
+        mp.setattr(bpe_encoder, "_TRANSLATION_UNITS", tuple(tweak_tus))
+        _, flag_so, flag_digest, _ = bpe_encoder._resolve_build_target(cache_dir)
+    assert flag_digest != base_digest and flag_so != base_so
+
+    # Changing any single source or header file's bytes changes the content hash.
+    orig_read_bytes = Path.read_bytes
+    all_files = sorted({*bpe_encoder._HEADERS, *(s for s, _ in bpe_encoder._TRANSLATION_UNITS)})
+    for fname in all_files:
+        with monkeypatch.context() as mp:
+
+            def _patched_read(self: Path, target: str = fname) -> bytes:
+                data = orig_read_bytes(self)
+                return data + b"\n" if self.name == target else data
+
+            mp.setattr(Path, "read_bytes", _patched_read)
+            _, _, mod_digest, _ = bpe_encoder._resolve_build_target(cache_dir)
+        assert mod_digest != base_digest, f"hash ignored change to {fname}"
+
+    # Warm build outside flock + concurrent cold builders do not collide and leave no staging dirs.
+    race_dir = tmp_path / "warm_cold_race"
+    with warm_native_bpe_build(race_dir):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            futs = [pool.submit(build_shared_library, race_dir) for _ in range(3)]
+            paths = [f.result() for f in futs]
+    assert len(set(paths)) == 1 and paths[0].is_file()
+    assert not list(race_dir.glob(".bpe_build_*"))
+
+
+def _char_sp_split_info(enc: Encoder) -> tuple[bool, set[str]]:
+    enabled = ctypes.c_uint8(0)
+    cps = (ctypes.c_uint32 * 16)()
+    num = ctypes.c_uint32(0)
+    rc = enc._lib.halo_bpe_char_sp_split_info(enc._handle, ctypes.byref(enabled), cps, 16, ctypes.byref(num))
+    assert rc == 0
+    assert num.value <= 16
+    return bool(enabled.value), {chr(cps[i]) for i in range(num.value)}
+
+
+def _make_char_sp_tokenizer(extra_merges: list[tuple[str, str]] | None = None) -> PreTrainedTokenizerFast:
+    vocab: dict[str, int] = {"<unk>": 0, "<eos>": 1, "<bos>": 2, "<|turn>": 3}
+    next_id = 4
+    for b in range(256):
+        vocab[f"<0x{b:02X}>"] = next_id
+        next_id += 1
+    single_chars = "\u2581" + "".join(chr(c) for c in range(0x21, 0x7F)) + "日本한국é\u0301\U0001f602\U0001f525"
+    for ch in single_chars:
+        if ch not in vocab:
+            vocab[ch] = next_id
+            next_id += 1
+    merges: list[tuple[str, str]] = [
+        ("a", "a"),
+        ("b", "aa"),
+        (">", "\u2581"),
+        ("<", "/"),
+        (">\u2581", "</"),
+        ("\u2581", "t"),
+        ("\u2581t", "h"),
+        ("\u2581th", "e"),
+        ("\u2581", "\u2581"),
+        ("\u2581\u2581", "\u2581"),
+        ("e", "\u0301"),
+    ]
+    if extra_merges:
+        merges.extend(extra_merges)
+    for left, right in merges:
+        merged = left + right
+        if merged not in vocab:
+            vocab[merged] = next_id
+            next_id += 1
+
+    tok = Tokenizer(
+        models.BPE(
+            vocab=vocab,
+            merges=merges,
+            unk_token="<unk>",
+            byte_fallback=True,
+            fuse_unk=True,
+            ignore_merges=False,
+        )
+    )
+    tok.normalizer = normalizers.Replace(" ", "\u2581")
+    tok.pre_tokenizer = pre_tokenizers.Split(" ", behavior="merged_with_previous", invert=False)
+    tok.add_special_tokens(
+        [AddedToken(s, special=True, normalized=False) for s in ("<unk>", "<eos>", "<bos>", "<|turn>")]
+    )
+    return PreTrainedTokenizerFast(tokenizer_object=tok, eos_token="<eos>", bos_token="<bos>", unk_token="<unk>")
+
+
+def test_char_sp_encode_arrow_tiebreak_and_invalid_utf8():
+    """Char-BPE matches HF on cross-word merges, tie-breaking, byte fallback, astral chars, truncation, and invalid UTF-8."""
+    tok = _make_char_sp_tokenizer()
+    enc = try_build(tok)
+    assert isinstance(enc, Encoder)
+    try:
+        assert _char_sp_split_info(enc) == (True, {">"})
+        native_docs = [
+            "",
+            "> </",
+            ">\u2581</",
+            "\u2581 ",
+            " \u2581",
+            "     ",
+            "a> </b",
+            "   >   </   ",
+            "\u2581\u2581> \u2581</\u2581 ",
+            "baaab",
+            "literal \u2581 here",
+            "<0x41> and <0x00> literal",
+            "astral \U0001f602\U0001f525 and fallback \U0001f63e\U00010fff",
+            "ctrl \r \x00 \x0c end",
+            "   spaces   everywhere   ",
+            "CJK 日本 한국 and combining e\u0301",
+            "a" * 160,
+            "the " * 40 + "> </ baaab",
+        ]
+        _assert_batch_and_arrow_parity(tok, enc, native_docs, expected_hf_fallbacks=0)
+
+        # Verify > </ actually merged into the single cross-word token >▁</ and baaab took leftmost tie-break.
+        out = enc.encode_batch(["> </", "baaab", "<0x41>"])
+        assert out[0] == [tok.convert_tokens_to_ids(">\u2581</")]
+        assert out[1] == [
+            tok.convert_tokens_to_ids("baa"),
+            tok.convert_tokens_to_ids("a"),
+            tok.convert_tokens_to_ids("b"),
+        ]
+        assert tok.convert_tokens_to_ids("<0x41>") not in out[2]
+
+        # Added tokens route per-document to HF.
+        mixed = ["clean the > </", "has <eos> token", "prefix <|turn> suffix", "baaab"]
+        _assert_batch_and_arrow_parity(tok, enc, mixed, expected_hf_fallbacks=2)
+
+        # Invalid UTF-8 bytes in raw C++ call trigger FALLBACK_HF without error or OOM.
+        raw_bad = b"bad\xffutf8"
+        raw_arr = np.frombuffer(raw_bad, dtype=np.uint8)
+        doc_off = np.array([0, len(raw_bad)], dtype=np.uint64)
+        out_ids_ptr = ctypes.POINTER(ctypes.c_int32)()
+        out_total = ctypes.c_uint64(0)
+        out_off = np.zeros(2, dtype=np.uint64)
+        out_fb = np.zeros(1, dtype=np.uint8)
+        out_nfb = ctypes.c_uint32(0)
+        rc = enc._lib.halo_bpe_encode_batch(
+            enc._handle,
+            raw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            doc_off.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+            1,
+            0,
+            ctypes.byref(out_ids_ptr),
+            ctypes.byref(out_total),
+            out_off.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+            out_fb.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.byref(out_nfb),
+        )
+        assert rc == 0
+        assert out_nfb.value == 1
+        assert int(out_fb[0]) == 1
+
+        # Arrow truncation past doc_limit must still validate UTF-8 across the tail and return FALLBACK_HF.
+        raw_trunc_bad = b"the the the the \xfftail"
+        raw_tarr = np.frombuffer(raw_trunc_bad, dtype=np.uint8)
+        t_doc_off = np.array([0, len(raw_trunc_bad)], dtype=np.int32)
+        t_out_ids = np.zeros(8, dtype=np.int32)
+        t_out_off = np.zeros(2, dtype=np.int64)
+        t_kept = ctypes.c_uint32(0)
+        t_fb_orig = np.zeros(1, dtype=np.uint32)
+        t_fb_slot = np.zeros(1, dtype=np.uint32)
+        t_fb_reason = np.zeros(1, dtype=np.uint8)
+        t_nfb = ctypes.c_uint32(0)
+        rc2 = enc._lib.halo_bpe_encode_arrow_batch(
+            enc._handle,
+            raw_tarr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.c_void_p(t_doc_off.ctypes.data),
+            4,
+            1,
+            0,
+            1,
+            2,
+            0,
+            0,
+            t_out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            8,
+            t_out_off.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            ctypes.byref(t_kept),
+            t_fb_orig.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            t_fb_slot.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            t_fb_reason.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.byref(t_nfb),
+        )
+        assert rc2 == 0
+        assert t_nfb.value == 1
+        assert int(t_fb_reason[0]) == 1
+    finally:
+        enc.close()
+
+
+def test_char_sp_json_builder_fail_closed_and_byte_level_unchanged(synthetic_qwen2_tokenizer):
+    """Char-BPE shape check fails closed on any mutation, and byte-level modes keep rejecting char-BPE knobs."""
+    char_base = json.loads(_make_char_sp_tokenizer().backend_tokenizer.to_str())
+    qwen_base = json.loads(synthetic_qwen2_tokenizer.backend_tokenizer.to_str())
+
+    def _mut(base, fn):
+        c = copy.deepcopy(base)
+        fn(c)
+        return json.dumps(c).encode("utf-8")
+
+    bad_payloads = [
+        _mut(char_base, lambda c: c["normalizer"].update({"extra": 1})),
+        _mut(char_base, lambda c: c["normalizer"]["pattern"].update({"extra": 1})),
+        _mut(char_base, lambda c: c["normalizer"].update({"content": "_"})),
+        _mut(char_base, lambda c: c["normalizer"].update({"pattern": {"Regex": " "}})),
+        _mut(char_base, lambda c: c.update({"normalizer": None})),
+        _mut(char_base, lambda c: c.update({"normalizer": {"type": "NFC"}})),
+        _mut(char_base, lambda c: c["pre_tokenizer"].update({"extra": 1})),
+        _mut(char_base, lambda c: c["pre_tokenizer"]["pattern"].update({"extra": 1})),
+        _mut(char_base, lambda c: c["pre_tokenizer"].update({"behavior": "Isolated"})),
+        _mut(char_base, lambda c: c["pre_tokenizer"].update({"invert": True})),
+        _mut(char_base, lambda c: c["model"].update({"byte_fallback": False})),
+        _mut(char_base, lambda c: c["model"].update({"ignore_merges": True})),
+        _mut(char_base, lambda c: c["added_tokens"][0].update({"normalized": True})),
+        _mut(char_base, lambda c: c["added_tokens"][0].pop("normalized")),
+        _mut(char_base, lambda c: c["model"]["vocab"].pop("<0x0A>")),
+        _mut(char_base, lambda c: c["model"]["vocab"].pop("\u2581")),
+        # Byte-level modes must continue rejecting char-BPE knobs.
+        _mut(qwen_base, lambda c: c["model"].update({"byte_fallback": True})),
+        _mut(qwen_base, lambda c: c["model"].update({"unk_token": "<unk>"})),
+        _mut(qwen_base, lambda c: c.update({"normalizer": char_base["normalizer"]})),
+    ]
+    for payload in bad_payloads:
+        handle, _, reason = _create_from_json_bytes(payload)
+        assert handle is None, payload[:160]
+        assert reason
+
+
+def test_char_sp_split_safeguards():
+    """Char-BPE split set handles astral codepoints, disables past 8 unsafe left chars, and disables on <0xXX> left merges."""
+    tok_astral = _make_char_sp_tokenizer([("\u2581", "a"), ("\U0001f602", "\u2581a")])
+    enc_astral = try_build(tok_astral)
+    assert isinstance(enc_astral, Encoder)
+    try:
+        assert _char_sp_split_info(enc_astral) == (True, {">", "\U0001f602"})
+        _assert_batch_and_arrow_parity(
+            tok_astral,
+            enc_astral,
+            ["\U0001f602 a", "\U0001f602\u2581a", "x \U0001f602 a > </"],
+            expected_hf_fallbacks=0,
+        )
+    finally:
+        enc_astral.close()
+
+    # 8 unsafe left codepoints keeps splitting enabled; 9 disables it (whole-document fallback still matches HF).
+    extra_7 = [(chr(ord("c") + i), "\u2581t") for i in range(7)]
+    tok_8 = _make_char_sp_tokenizer(extra_7)
+    enc_8 = try_build(tok_8)
+    assert isinstance(enc_8, Encoder)
+    try:
+        enabled, unsafe_set = _char_sp_split_info(enc_8)
+        assert enabled is True
+        assert unsafe_set == {">", *(chr(ord("c") + i) for i in range(7))}
+        _assert_batch_and_arrow_parity(tok_8, enc_8, ["c the d the > </", "a> </b"], expected_hf_fallbacks=0)
+    finally:
+        enc_8.close()
+
+    tok_9 = _make_char_sp_tokenizer([*extra_7, ("z", "\u2581t")])
+    enc_9 = try_build(tok_9)
+    assert isinstance(enc_9, Encoder)
+    try:
+        assert _char_sp_split_info(enc_9) == (False, set())
+        _assert_batch_and_arrow_parity(tok_9, enc_9, ["z the > </", "a> </b", "     "], expected_hf_fallbacks=0)
+    finally:
+        enc_9.close()
+
+    # Any <0xXX> byte-fallback token as a merge left operand disables splitting.
+    tok_bf = _make_char_sp_tokenizer([("<0xF0>", "<0x9F>")])
+    enc_bf = try_build(tok_bf)
+    assert isinstance(enc_bf, Encoder)
+    try:
+        assert _char_sp_split_info(enc_bf) == (False, set())
+        _assert_batch_and_arrow_parity(
+            tok_bf, enc_bf, ["fallback \U0001f63e the > </", "a> </b"], expected_hf_fallbacks=0
+        )
+    finally:
+        enc_bf.close()
+
+
+def test_gemma4_cached_char_sp_parity():
+    """Cached Gemma 4 tokenizer derives L == {'>'} and matches HF across split edge cases and Arrow truncation."""
+    try:
+        tok = AutoTokenizer.from_pretrained("google/gemma-4-26B-A4B-it", local_files_only=True)
+    except Exception as exc:
+        pytest.skip(f"google/gemma-4-26B-A4B-it not present in local HF cache: {exc}")
+    enc = try_build(tok)
+    assert isinstance(enc, Encoder)
+    try:
+        assert _char_sp_split_info(enc) == (True, {">"})
+        docs = [
+            "",
+            "> </",
+            ">\u2581</",
+            "\u2581 ",
+            " \u2581",
+            "     ",
+            "a     b",
+            "a> </b",
+            "   >   </   ",
+            "\u2581\u2581> \u2581</\u2581 ",
+            "literal \u2581 here",
+            "<0x41> and <0x00> literal",
+            "astral \U0001f602\U0001f525 and fallback \U0001f63e\U00010fff",
+            "ctrl \r \x00 \x0c end",
+            "   spaces   everywhere   ",
+            "CJK 日本語 한국어 and combining e\u0301",
+            "long_unbroken_piece_" * 10,
+            "a" * 200,
+            "The quick brown fox jumps over the lazy dog. " * 20,
+        ]
+        _assert_batch_and_arrow_parity(tok, enc, docs, expected_hf_fallbacks=0)
+        mixed = ["clean text", "with <eos> special", "with <|turn>user", "tail > </"]
+        _assert_batch_and_arrow_parity(tok, enc, mixed, expected_hf_fallbacks=2)
     finally:
         enc.close()
 
