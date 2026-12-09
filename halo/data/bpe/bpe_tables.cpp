@@ -64,7 +64,10 @@ bool BpeTables::init(
     const int32_t* bmp_ids,
     uint32_t num_astral,
     const uint32_t* astral_cps,
-    const int32_t* astral_ids
+    const int32_t* astral_ids,
+    uint8_t char_sp_split_flag,
+    uint32_t num_unsafe_left,
+    const uint32_t* unsafe_left_cps
 ) {
     if (mode > SCANNER_CHAR_SP) return false;
     if (num_merges > (1u << 28) || num_vocab > (1u << 28)) return false;
@@ -161,6 +164,22 @@ bool BpeTables::init(
                     idx = (idx + 1u) & astral_mask;
                 }
             }
+        }
+        if (char_sp_split_flag != 0u) {
+            if (num_unsafe_left > kMaxCharSpUnsafeLeft || (num_unsafe_left > 0u && !unsafe_left_cps)) {
+                return false;
+            }
+            char_sp_unsafe_bmp = static_cast<uint64_t*>(std::calloc(1024u, sizeof(uint64_t)));
+            if (!char_sp_unsafe_bmp) return false;
+            for (uint32_t i = 0; i < num_unsafe_left; ++i) {
+                uint32_t cp = unsafe_left_cps[i];
+                if (cp < 65536u) {
+                    char_sp_unsafe_bmp[cp >> 6] |= (1ULL << (cp & 63u));
+                } else {
+                    char_sp_unsafe_astral[char_sp_unsafe_astral_len++] = cp;
+                }
+            }
+            char_sp_split_enabled = true;
         }
     }
     if (!build_added_trie(num_added, added_data, added_offsets)) return false;
@@ -296,6 +315,7 @@ struct PackScratch {
 BpeTables::~BpeTables() {
     std::free(bmp_token_ids);
     std::free(astral_table);
+    std::free(char_sp_unsafe_bmp);
     std::free(merge_table);
     std::free(vocab_table);
 }
@@ -322,7 +342,6 @@ BpeEncoder::~BpeEncoder() {
 
 bool BpeEncoder::init_state(BpeTables* shared_tables) {
     tables = shared_tables;
-    if (shared_tables->scanner_mode == SCANNER_CHAR_SP) return true;
     cache_slots = static_cast<CacheSlot*>(std::calloc(kCacheSize, sizeof(CacheSlot)));
     if (!cache_slots) return false;
     if (!cache_keys.reserve(1u << 20)) return false;
@@ -349,7 +368,10 @@ BpeEncoder* create_encoder_from_tables(
     const int32_t* bmp_ids,
     uint32_t num_astral,
     const uint32_t* astral_cps,
-    const int32_t* astral_ids
+    const int32_t* astral_ids,
+    uint8_t char_sp_split_flag,
+    uint32_t num_unsafe_left,
+    const uint32_t* unsafe_left_cps
 ) {
     if (!byte_token_ids) return nullptr;
     BpeTables* tables = static_cast<BpeTables*>(std::calloc(1, sizeof(BpeTables)));
@@ -374,7 +396,10 @@ BpeEncoder* create_encoder_from_tables(
             bmp_ids,
             num_astral,
             astral_cps,
-            astral_ids
+            astral_ids,
+            char_sp_split_flag,
+            num_unsafe_left,
+            unsafe_left_cps
         )) {
         tables->~BpeTables();
         std::free(tables);
@@ -718,6 +743,40 @@ int halo_bpe_scan_debug(
         return scan_debug_tekken(data, len, out_piece_offsets, out_num_pieces, out_fallback, nfc);
     }
     return -1;
+}
+
+int halo_bpe_char_sp_split_info(
+    void* handle,
+    uint8_t* out_split_enabled,
+    uint32_t* out_unsafe_cps,
+    uint32_t max_cps,
+    uint32_t* out_num_unsafe_cps
+) {
+    if (!handle || !out_split_enabled || !out_num_unsafe_cps) return -1;
+    const BpeTables* t = static_cast<BpeEncoder*>(handle)->tables;
+    if (!t) return -1;
+    *out_split_enabled = t->char_sp_split_enabled ? 1u : 0u;
+    uint32_t total = 0u;
+    if (t->char_sp_split_enabled && t->char_sp_unsafe_bmp) {
+        for (uint32_t w = 0; w < 1024u; ++w) {
+            uint64_t bits = t->char_sp_unsafe_bmp[w];
+            while (bits != 0u) {
+                uint32_t b = (uint32_t)__builtin_ctzll(bits);
+                uint32_t cp = (w << 6) | b;
+                if (out_unsafe_cps && total < max_cps) out_unsafe_cps[total] = cp;
+                ++total;
+                bits &= bits - 1u;
+            }
+        }
+        for (uint32_t i = 0; i < t->char_sp_unsafe_astral_len; ++i) {
+            if (out_unsafe_cps && total < max_cps) {
+                out_unsafe_cps[total] = t->char_sp_unsafe_astral[i];
+            }
+            ++total;
+        }
+    }
+    *out_num_unsafe_cps = total;
+    return 0;
 }
 
 }  // extern "C"

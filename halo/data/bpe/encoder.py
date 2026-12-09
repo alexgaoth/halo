@@ -81,6 +81,12 @@ _PROBE_TEXTS: tuple[str, ...] = (
     "longword" * 20 + " " + "x" * 150,
     "def f(x):\n\treturn x * 2  # comment\n\n\n   ",
     "embedded\x00nul\x00bytes",
+    "> </",
+    ">\u2581</",
+    "\u2581 ",
+    " \u2581",
+    "     ",
+    "a> </b",
     "> </ literal \u2581 <0x41> <0x00> \x0c",
     "astral in-vocab \U0001f602\U0001f525 and byte-fallback \U0001f63e\U00010fff",
 )
@@ -296,6 +302,15 @@ def _configure_lib_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_uint8),
     ]
     lib.halo_bpe_scan_debug.restype = ctypes.c_int
+
+    lib.halo_bpe_char_sp_split_info.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.halo_bpe_char_sp_split_info.restype = ctypes.c_int
 
     lib.halo_bpe_clone_state.argtypes = [ctypes.c_void_p]
     lib.halo_bpe_clone_state.restype = ctypes.c_void_p

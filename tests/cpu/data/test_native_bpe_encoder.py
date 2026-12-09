@@ -1334,7 +1334,17 @@ def test_build_hash_changes_on_any_source_or_flag_and_warm_cold_no_collision(tmp
     assert not list(race_dir.glob(".bpe_build_*"))
 
 
-def _make_char_sp_tokenizer() -> PreTrainedTokenizerFast:
+def _char_sp_split_info(enc: Encoder) -> tuple[bool, set[str]]:
+    enabled = ctypes.c_uint8(0)
+    cps = (ctypes.c_uint32 * 16)()
+    num = ctypes.c_uint32(0)
+    rc = enc._lib.halo_bpe_char_sp_split_info(enc._handle, ctypes.byref(enabled), cps, 16, ctypes.byref(num))
+    assert rc == 0
+    assert num.value <= 16
+    return bool(enabled.value), {chr(cps[i]) for i in range(num.value)}
+
+
+def _make_char_sp_tokenizer(extra_merges: list[tuple[str, str]] | None = None) -> PreTrainedTokenizerFast:
     vocab: dict[str, int] = {"<unk>": 0, "<eos>": 1, "<bos>": 2, "<|turn>": 3}
     next_id = 4
     for b in range(256):
@@ -1358,6 +1368,8 @@ def _make_char_sp_tokenizer() -> PreTrainedTokenizerFast:
         ("\u2581\u2581", "\u2581"),
         ("e", "\u0301"),
     ]
+    if extra_merges:
+        merges.extend(extra_merges)
     for left, right in merges:
         merged = left + right
         if merged not in vocab:
@@ -1388,9 +1400,17 @@ def test_char_sp_encode_arrow_tiebreak_and_invalid_utf8():
     enc = try_build(tok)
     assert isinstance(enc, Encoder)
     try:
+        assert _char_sp_split_info(enc) == (True, {">"})
         native_docs = [
             "",
             "> </",
+            ">\u2581</",
+            "\u2581 ",
+            " \u2581",
+            "     ",
+            "a> </b",
+            "   >   </   ",
+            "\u2581\u2581> \u2581</\u2581 ",
             "baaab",
             "literal \u2581 here",
             "<0x41> and <0x00> literal",
@@ -1398,6 +1418,7 @@ def test_char_sp_encode_arrow_tiebreak_and_invalid_utf8():
             "ctrl \r \x00 \x0c end",
             "   spaces   everywhere   ",
             "CJK 日本 한국 and combining e\u0301",
+            "a" * 160,
             "the " * 40 + "> </ baaab",
         ]
         _assert_batch_and_arrow_parity(tok, enc, native_docs, expected_hf_fallbacks=0)
@@ -1440,6 +1461,41 @@ def test_char_sp_encode_arrow_tiebreak_and_invalid_utf8():
         assert rc == 0
         assert out_nfb.value == 1
         assert int(out_fb[0]) == 1
+
+        # Arrow truncation past doc_limit must still validate UTF-8 across the tail and return FALLBACK_HF.
+        raw_trunc_bad = b"the the the the \xfftail"
+        raw_tarr = np.frombuffer(raw_trunc_bad, dtype=np.uint8)
+        t_doc_off = np.array([0, len(raw_trunc_bad)], dtype=np.int32)
+        t_out_ids = np.zeros(8, dtype=np.int32)
+        t_out_off = np.zeros(2, dtype=np.int64)
+        t_kept = ctypes.c_uint32(0)
+        t_fb_orig = np.zeros(1, dtype=np.uint32)
+        t_fb_slot = np.zeros(1, dtype=np.uint32)
+        t_fb_reason = np.zeros(1, dtype=np.uint8)
+        t_nfb = ctypes.c_uint32(0)
+        rc2 = enc._lib.halo_bpe_encode_arrow_batch(
+            enc._handle,
+            raw_tarr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.c_void_p(t_doc_off.ctypes.data),
+            4,
+            1,
+            0,
+            1,
+            2,
+            0,
+            0,
+            t_out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            8,
+            t_out_off.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            ctypes.byref(t_kept),
+            t_fb_orig.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            t_fb_slot.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            t_fb_reason.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.byref(t_nfb),
+        )
+        assert rc2 == 0
+        assert t_nfb.value == 1
+        assert int(t_fb_reason[0]) == 1
     finally:
         enc.close()
 
@@ -1482,8 +1538,59 @@ def test_char_sp_json_builder_fail_closed_and_byte_level_unchanged(synthetic_qwe
         assert reason
 
 
+def test_char_sp_split_safeguards():
+    """Char-BPE split set handles astral codepoints, disables past 8 unsafe left chars, and disables on <0xXX> left merges."""
+    tok_astral = _make_char_sp_tokenizer([("\u2581", "a"), ("\U0001f602", "\u2581a")])
+    enc_astral = try_build(tok_astral)
+    assert isinstance(enc_astral, Encoder)
+    try:
+        assert _char_sp_split_info(enc_astral) == (True, {">", "\U0001f602"})
+        _assert_batch_and_arrow_parity(
+            tok_astral,
+            enc_astral,
+            ["\U0001f602 a", "\U0001f602\u2581a", "x \U0001f602 a > </"],
+            expected_hf_fallbacks=0,
+        )
+    finally:
+        enc_astral.close()
+
+    # 8 unsafe left codepoints keeps splitting enabled; 9 disables it (whole-document fallback still matches HF).
+    extra_7 = [(chr(ord("c") + i), "\u2581t") for i in range(7)]
+    tok_8 = _make_char_sp_tokenizer(extra_7)
+    enc_8 = try_build(tok_8)
+    assert isinstance(enc_8, Encoder)
+    try:
+        enabled, unsafe_set = _char_sp_split_info(enc_8)
+        assert enabled is True
+        assert unsafe_set == {">", *(chr(ord("c") + i) for i in range(7))}
+        _assert_batch_and_arrow_parity(tok_8, enc_8, ["c the d the > </", "a> </b"], expected_hf_fallbacks=0)
+    finally:
+        enc_8.close()
+
+    tok_9 = _make_char_sp_tokenizer([*extra_7, ("z", "\u2581t")])
+    enc_9 = try_build(tok_9)
+    assert isinstance(enc_9, Encoder)
+    try:
+        assert _char_sp_split_info(enc_9) == (False, set())
+        _assert_batch_and_arrow_parity(tok_9, enc_9, ["z the > </", "a> </b", "     "], expected_hf_fallbacks=0)
+    finally:
+        enc_9.close()
+
+    # Any <0xXX> byte-fallback token as a merge left operand disables splitting.
+    tok_bf = _make_char_sp_tokenizer([("<0xF0>", "<0x9F>")])
+    enc_bf = try_build(tok_bf)
+    assert isinstance(enc_bf, Encoder)
+    try:
+        assert _char_sp_split_info(enc_bf) == (False, set())
+        _assert_batch_and_arrow_parity(
+            tok_bf, enc_bf, ["fallback \U0001f63e the > </", "a> </b"], expected_hf_fallbacks=0
+        )
+    finally:
+        enc_bf.close()
+
+
 def test_gemma4_cached_char_sp_parity():
-    """Cached Gemma 4 tokenizer builds natively and matches HF across adversarial docs and Arrow truncation."""
+    """Cached Gemma 4 tokenizer derives L == {'>'} and matches HF across split edge cases and Arrow truncation."""
     try:
         tok = AutoTokenizer.from_pretrained("google/gemma-4-26B-A4B-it", local_files_only=True)
     except Exception as exc:
@@ -1491,15 +1598,26 @@ def test_gemma4_cached_char_sp_parity():
     enc = try_build(tok)
     assert isinstance(enc, Encoder)
     try:
+        assert _char_sp_split_info(enc) == (True, {">"})
         docs = [
             "",
             "> </",
+            ">\u2581</",
+            "\u2581 ",
+            " \u2581",
+            "     ",
+            "a     b",
+            "a> </b",
+            "   >   </   ",
+            "\u2581\u2581> \u2581</\u2581 ",
             "literal \u2581 here",
             "<0x41> and <0x00> literal",
             "astral \U0001f602\U0001f525 and fallback \U0001f63e\U00010fff",
             "ctrl \r \x00 \x0c end",
             "   spaces   everywhere   ",
             "CJK 日本語 한국어 and combining e\u0301",
+            "long_unbroken_piece_" * 10,
+            "a" * 200,
             "The quick brown fox jumps over the lazy dog. " * 20,
         ]
         _assert_batch_and_arrow_parity(tok, enc, docs, expected_hf_fallbacks=0)

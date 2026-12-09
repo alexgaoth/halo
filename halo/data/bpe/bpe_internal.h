@@ -33,6 +33,7 @@ enum FallbackReason : uint8_t {
 constexpr uint32_t kCacheBits = 18;
 constexpr uint32_t kCacheSize = 1u << kCacheBits;
 constexpr uint32_t kMaxMemchrFirstBytes = 4u;
+constexpr uint32_t kMaxCharSpUnsafeLeft = 8u;
 constexpr uint64_t kEmptyMergeKey = UINT64_MAX;
 
 template <typename T>
@@ -380,6 +381,10 @@ struct BpeTables {
     int32_t* bmp_token_ids = nullptr;
     AstralSlot* astral_table = nullptr;
     uint32_t astral_mask = 0;
+    bool char_sp_split_enabled = false;
+    uint64_t* char_sp_unsafe_bmp = nullptr;
+    uint32_t char_sp_unsafe_astral[kMaxCharSpUnsafeLeft];
+    uint32_t char_sp_unsafe_astral_len = 0u;
 
     MergeSlot* merge_table = nullptr;
     uint32_t merge_mask = 0;
@@ -417,7 +422,10 @@ struct BpeTables {
         const int32_t* bmp_ids = nullptr,
         uint32_t num_astral = 0u,
         const uint32_t* astral_cps = nullptr,
-        const int32_t* astral_ids = nullptr
+        const int32_t* astral_ids = nullptr,
+        uint8_t char_sp_split_flag = 0u,
+        uint32_t num_unsafe_left = 0u,
+        const uint32_t* unsafe_left_cps = nullptr
     );
     bool build_added_trie(uint32_t num_added, const uint8_t* added_data, const uint32_t* added_offsets);
 
@@ -584,7 +592,10 @@ BpeEncoder* create_encoder_from_tables(
     const int32_t* bmp_ids = nullptr,
     uint32_t num_astral = 0u,
     const uint32_t* astral_cps = nullptr,
-    const int32_t* astral_ids = nullptr
+    const int32_t* astral_ids = nullptr,
+    uint8_t char_sp_split_flag = 0u,
+    uint32_t num_unsafe_left = 0u,
+    const uint32_t* unsafe_left_cps = nullptr
 );
 
 int scan_debug_qwen2(const uint8_t* data, uint32_t len, const uint32_t** out_offsets, uint32_t* out_num, uint8_t* out_fb, bool has_nfc);

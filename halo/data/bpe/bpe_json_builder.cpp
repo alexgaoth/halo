@@ -708,6 +708,39 @@ static bool parse_added_tokens(
     });
 }
 
+static inline int upper_hex_val(uint8_t c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static inline bool parse_byte_fallback_token(const uint8_t* ptr, uint32_t len, uint8_t& out_byte) {
+    if (len != 6u || ptr[0] != '<' || ptr[1] != '0' || ptr[2] != 'x' || ptr[5] != '>') return false;
+    int hi = upper_hex_val(ptr[3]);
+    int lo = upper_hex_val(ptr[4]);
+    if (hi < 0 || lo < 0) return false;
+    out_byte = (uint8_t)((hi << 4) | lo);
+    return true;
+}
+
+struct CharSpSplitInfo {
+    bool disabled = false;
+    uint32_t cps[kMaxCharSpUnsafeLeft];
+    uint32_t len = 0u;
+
+    void add(uint32_t cp) {
+        if (disabled) return;
+        for (uint32_t i = 0; i < len; ++i) {
+            if (cps[i] == cp) return;
+        }
+        if (len >= kMaxCharSpUnsafeLeft) {
+            disabled = true;
+            return;
+        }
+        cps[len++] = cp;
+    }
+};
+
 static bool parse_merges_array(
     JsonParser& jp,
     const VocabStrMap& vmap,
@@ -715,11 +748,13 @@ static bool parse_merges_array(
     Buf<uint8_t>& cat,
     Buf<int32_t>& merge_left,
     Buf<int32_t>& merge_right,
-    Buf<int32_t>& merge_out
+    Buf<int32_t>& merge_out,
+    CharSpSplitInfo& split_info
 ) {
     merge_left.clear();
     merge_right.clear();
     merge_out.clear();
+    split_info = CharSpSplitInfo{};
     return jp.parse_array("malformed BPE merges", [&]() -> bool {
         jp.skip_ws();
         if (jp.p >= jp.end) return jp.fail("malformed JSON: unexpected end of merges");
@@ -755,6 +790,30 @@ static bool parse_merges_array(
             return jp.fail("malformed BPE merge entry");
         }
         if (llen == 0u || rlen == 0u) return jp.fail("empty BPE merge half");
+        if (!split_info.disabled) {
+            uint8_t bv = 0u;
+            if (llen == 6u && lptr[0] == '<' && parse_byte_fallback_token(lptr, llen, bv)) {
+                split_info.disabled = true;
+            } else if (rlen >= 3u && rptr[0] == 0xE2u && rptr[1] == 0x96u && rptr[2] == 0x81u) {
+                uint32_t pos = 0u;
+                uint32_t last_cp = 0u;
+                bool ok = true;
+                while (pos < llen) {
+                    uint32_t cp = 0u, clen = 0u;
+                    if (!decode_utf8(lptr, pos, llen, cp, clen)) {
+                        ok = false;
+                        break;
+                    }
+                    last_cp = cp;
+                    pos += clen;
+                }
+                if (!ok) {
+                    split_info.disabled = true;
+                } else if (last_cp != 0x2581u) {
+                    split_info.add(last_cp);
+                }
+            }
+        }
         int32_t lid = 0, rid = 0, mid = 0;
         if (!vmap.find(lptr, llen, lid) || !vmap.find(rptr, rlen, rid)) {
             return jp.fail("merge references token absent from vocab");
@@ -810,6 +869,7 @@ static bool parse_model(
     Buf<int32_t>& merge_left,
     Buf<int32_t>& merge_right,
     Buf<int32_t>& merge_out,
+    CharSpSplitInfo& split_info,
     bool& ignore_merges,
     bool& byte_fallback,
     bool& has_unk_token
@@ -868,7 +928,7 @@ static bool parse_model(
             jp.skip_ws();
             merges_start = jp.p;
             if (saw_vocab) {
-                if (!parse_merges_array(jp, vmap, tmp, cat, merge_left, merge_right, merge_out)) {
+                if (!parse_merges_array(jp, vmap, tmp, cat, merge_left, merge_right, merge_out, split_info)) {
                     return false;
                 }
                 merges_parsed = true;
@@ -890,7 +950,7 @@ static bool parse_model(
     if (!saw_merges) return jp.fail("malformed BPE merges");
     if (!merges_parsed) {
         JsonParser mp{merges_start, merges_end, jp.err_buf, jp.err_cap, jp.has_err};
-        bool ok = parse_merges_array(mp, vmap, tmp, cat, merge_left, merge_right, merge_out);
+        bool ok = parse_merges_array(mp, vmap, tmp, cat, merge_left, merge_right, merge_out, split_info);
         jp.has_err = mp.has_err;
         if (!ok) return false;
     }
@@ -944,27 +1004,13 @@ static bool pack_meta_buf(
     return out.len <= UINT32_MAX;
 }
 
-static inline int upper_hex_val(uint8_t c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-static inline bool parse_byte_fallback_token(const uint8_t* ptr, uint32_t len, uint8_t& out_byte) {
-    if (len != 6u || ptr[0] != '<' || ptr[1] != '0' || ptr[2] != 'x' || ptr[5] != '>') return false;
-    int hi = upper_hex_val(ptr[3]);
-    int lo = upper_hex_val(ptr[4]);
-    if (hi < 0 || lo < 0) return false;
-    out_byte = (uint8_t)((hi << 4) | lo);
-    return true;
-}
-
 static bool build_from_json(JsonParser& jp, BpeEncoder*& out_enc, Buf<uint8_t>& meta_buf) {
     Buf<uint8_t> tmp, cat, added_raw, added_norm;
     Buf<uint32_t> added_offsets;
     if (!added_offsets.push_back(0u)) return jp.fail("allocation failed");
     VocabStrMap vmap;
     Buf<int32_t> merge_left, merge_right, merge_out;
+    CharSpSplitInfo split_info;
     NormalizerKind norm_kind = NORM_NONE;
     bool ignore_merges = false;
     bool byte_fallback = false;
@@ -984,7 +1030,7 @@ static bool build_from_json(JsonParser& jp, BpeEncoder*& out_enc, Buf<uint8_t>& 
         }
         if (str_eq(key, klen, "model")) {
             if (!parse_model(
-                    jp, tmp, cat, vmap, merge_left, merge_right, merge_out,
+                    jp, tmp, cat, vmap, merge_left, merge_right, merge_out, split_info,
                     ignore_merges, byte_fallback, has_unk_token
                 )) {
                 return false;
@@ -1071,7 +1117,10 @@ static bool build_from_json(JsonParser& jp, BpeEncoder*& out_enc, Buf<uint8_t>& 
             bmp_ids.data,
             (uint32_t)astral_cps.len,
             astral_cps.len ? astral_cps.data : nullptr,
-            astral_ids.len ? astral_ids.data : nullptr
+            astral_ids.len ? astral_ids.data : nullptr,
+            split_info.disabled ? 0u : 1u,
+            split_info.disabled ? 0u : split_info.len,
+            (!split_info.disabled && split_info.len) ? split_info.cps : nullptr
         );
         return out_enc != nullptr || jp.fail("native BPE encoder initialization failed");
     }
