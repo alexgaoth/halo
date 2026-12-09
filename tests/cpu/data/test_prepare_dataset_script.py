@@ -5,21 +5,30 @@ what the sharded loader hands ``N`` DP ranks, every row exactly once."""
 
 import contextlib
 import json
+import logging
 import multiprocessing
 import os
+import re
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
-from datasets import Dataset, DatasetDict
+from datasets import Dataset, DatasetDict, load_from_disk
 from datasets.table import MemoryMappedTable
+from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, trainers
+from transformers import PreTrainedTokenizerFast
 
+from halo.data.bpe.encoder import QWEN2_PATTERN, resolve_cached_encoder_key
 from halo.data.preprocessed import prepare_dataset_tool
-from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.metadata import PreprocessingConfig, load_preprocessed_metadata
+from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.sources.loading import load_preprocessed_dataset
 from tests.common.repo import REPO_ROOT
 from tests.common.tiny_models import word_level_tokenizer
@@ -492,6 +501,303 @@ def test_forked_load_propagates_child_error_and_reaps_child_on_parent_error(tmp_
     assert child_pid.value > 0
     with pytest.raises(ProcessLookupError):
         os.kill(child_pid.value, 0)
+
+
+_OPERATION_LOG_RE = re.compile(r"^\[(?P<operation>.+)\] Main \(rank \d+\)(?P<end>\.\.\.| completed)$")
+
+
+def _make_fast_bpe_tokenizer(*, native: bool) -> PreTrainedTokenizerFast:
+    corpus = [
+        "The quick brown fox jumps over the lazy dog.",
+        "Alpha beta gamma delta epsilon zeta eta theta.",
+        "One two three four five six seven eight nine ten.",
+    ]
+    backend = Tokenizer(models.BPE())
+    if native:
+        backend.pre_tokenizer = pre_tokenizers.Sequence(
+            [
+                pre_tokenizers.Split(Regex(QWEN2_PATTERN), behavior="isolated", invert=False),
+                pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+            ]
+        )
+    else:
+        backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=512,
+        special_tokens=["<|im_end|>", "<|pad|>"],
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+    )
+    backend.train_from_iterator(corpus, trainer)
+    tok = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<|im_end|>", pad_token="<|pad|>")
+    assert (resolve_cached_encoder_key(tok) is not None) == native
+    return tok
+
+
+def _write_sample_parquet(path, n_rows: int = 1_250) -> None:
+    texts = [
+        None if i % 41 == 0 else ("" if i % 53 == 0 else f"row {i} alpha beta gamma delta {(i % 7) * 'fox '}")
+        for i in range(n_rows)
+    ]
+    tbl = pa.table({"id": pa.array(range(n_rows), type=pa.int64()), "text": pa.array(texts, type=pa.string())})
+    pq.write_table(tbl, path, row_group_size=400)
+
+
+def _stub_prep_env(monkeypatch, tmp_path, tokenizer) -> None:
+    monkeypatch.setattr(prepare_dataset_tool, "PartialState", lambda: types.SimpleNamespace(num_processes=1))
+    monkeypatch.setattr(
+        prepare_dataset_tool,
+        "AutoConfig",
+        types.SimpleNamespace(from_pretrained=lambda *a, **k: types.SimpleNamespace(model_type="qwen3")),
+    )
+    monkeypatch.setattr(prepare_dataset_tool, "load_tokenizer", lambda _c: tokenizer)
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_cache"))
+
+
+def test_direct_parquet_native_bpe_overlaps_projects_matches_base_and_clock(tmp_path, monkeypatch, caplog):
+    """Eligible local Parquet reads only ``text_field`` on a thread overlapped with tokenizer load, emits
+    OperationClock load/map/write spans, matches ``Dataset.from_parquet`` output bit-for-bit, and writes
+    ``metadata.json`` identical (excluding ``created_at``) to the forked loader."""
+    pq_path = tmp_path / "sample.parquet"
+    _write_sample_parquet(pq_path)
+    tok = _make_fast_bpe_tokenizer(native=True)
+
+    # Base reference through Dataset.from_parquet (disk-backed).
+    base_cfg = PreprocessingConfig(
+        model_name_or_path="dummy", mode="text", max_length=64, pack_sequences=True, packing_strategy="bfd", num_proc=2
+    )
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "base_cache"))
+    base_ds = Dataset.from_parquet(str(pq_path), keep_in_memory=False)
+    expected = preprocess_dataset(base_ds, tok, base_cfg)["train"]
+
+    _stub_prep_env(monkeypatch, tmp_path, tok)
+    reader_started, tok_started = threading.Event(), threading.Event()
+    overlap_seen, projected_cols = {"reader": False, "tok": False}, []
+    real_read_table = pq.read_table
+
+    def _spy_read_table(source, columns=None, **kwargs):
+        projected_cols.append(columns)
+        reader_started.set()
+        overlap_seen["reader"] = tok_started.wait(timeout=5.0)
+        return real_read_table(source, columns=columns, **kwargs)
+
+    def _spy_load_tok(_cfg):
+        tok_started.set()
+        overlap_seen["tok"] = reader_started.wait(timeout=5.0)
+        return tok
+
+    monkeypatch.setattr(prepare_dataset_tool.pq, "read_table", _spy_read_table)
+    monkeypatch.setattr(prepare_dataset_tool, "load_tokenizer", _spy_load_tok)
+    real_load_input = prepare_dataset_tool.load_input_dataset
+    monkeypatch.setattr(
+        prepare_dataset_tool,
+        "load_input_dataset",
+        lambda _a: (_ for _ in ()).throw(AssertionError("forked loader must not run for eligible local parquet")),
+    )
+
+    out_1 = tmp_path / "out_unsharded"
+    args_1 = prepare_dataset_tool.PrepareDatasetArguments(input=str(pq_path), output=str(out_1))
+    caplog.clear()
+    t0 = time.time()
+    with caplog.at_level(logging.INFO, logger="halo"):
+        prepare_dataset_tool.run_dataset_preparation(args_1, base_cfg)
+    t1 = time.time()
+
+    assert overlap_seen == {"reader": True, "tok": True}
+    assert projected_cols == [["text"]]
+    loaded_1 = load_from_disk(str(out_1))["train"]
+    meta_1 = load_preprocessed_metadata(str(out_1))
+    assert meta_1 is not None and meta_1.num_shards == 1 and meta_1.total_train_examples == len(expected)
+    assert loaded_1.column_names == expected.column_names
+    assert loaded_1["input_ids"] == expected["input_ids"]
+    assert loaded_1["seq_lengths"] == expected["seq_lengths"]
+
+    # OperationClock spans: load before first op, map op logged start+end, write after last op.
+    starts, spans = {}, []
+    for rec in caplog.records:
+        m = _OPERATION_LOG_RE.match(rec.getMessage())
+        if m is None:
+            continue
+        if m["end"] == "...":
+            starts[m["operation"]] = rec.created
+        elif m["operation"] in starts:
+            spans.append((m["operation"], starts.pop(m["operation"]), rec.created))
+    assert len(spans) == 1 and "tokenizing and packing train" in spans[0][0]
+    assert spans[0][1] >= t0 and spans[0][2] <= t1
+
+    monkeypatch.setattr(prepare_dataset_tool.pq, "read_table", real_read_table)
+    monkeypatch.setattr(prepare_dataset_tool, "load_tokenizer", lambda _c: tok)
+    monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", real_load_input)
+    monkeypatch.setattr(prepare_dataset_tool, "_find_direct_parquet_path", lambda _a, _c: None)
+    out_forked = tmp_path / "out_forked"
+    prepare_dataset_tool.run_dataset_preparation(
+        prepare_dataset_tool.PrepareDatasetArguments(input=str(pq_path), output=str(out_forked)), base_cfg
+    )
+    direct_meta = json.loads((out_1 / "metadata.json").read_text())
+    forked_meta = json.loads((out_forked / "metadata.json").read_text())
+    direct_meta.pop("created_at")
+    forked_meta.pop("created_at")
+    assert direct_meta == forked_meta
+
+
+def test_direct_parquet_unsupported_tokenizer_spills_arrow_reaches_forked_fused_and_matches_base(
+    tmp_path, monkeypatch
+):
+    """An unsupported tokenizer (Gemma-like, ``encoder_key is None``) spills the direct-read Parquet table to a
+    single Arrow file so ``cache_files`` is non-empty for the forked fused path, cleans it up on exit, and matches
+    ``Dataset.from_parquet`` output bit-for-bit."""
+    pq_path = tmp_path / "gemma_like.parquet"
+    _write_sample_parquet(pq_path)
+    tok = _make_fast_bpe_tokenizer(native=False)
+
+    cfg = PreprocessingConfig(
+        model_name_or_path="dummy", mode="text", max_length=64, pack_sequences=True, packing_strategy="bfd", num_proc=2
+    )
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "base_cache"))
+    expected = preprocess_dataset(Dataset.from_parquet(str(pq_path), keep_in_memory=False), tok, cfg)["train"]
+
+    _stub_prep_env(monkeypatch, tmp_path, tok)
+    seen: dict[str, object] = {}
+    real_bake = prepare_dataset_tool.bake
+
+    def _spy_bake(dataset, tokenizer_or_processor, config, output_dir, scratch):
+        train_split = dataset["train"]
+        seen["cache_files"] = list(train_split.cache_files)
+        seen["table_type"] = type(train_split._data)
+        seen["cache_exists_during_bake"] = bool(train_split.cache_files) and os.path.isfile(
+            train_split.cache_files[0]["filename"]
+        )
+        return real_bake(dataset, tokenizer_or_processor, config, output_dir, scratch)
+
+    monkeypatch.setattr(prepare_dataset_tool, "bake", _spy_bake)
+    out = tmp_path / "out_gemma"
+    args = prepare_dataset_tool.PrepareDatasetArguments(input=str(pq_path), output=str(out))
+    prepare_dataset_tool.run_dataset_preparation(args, cfg)
+
+    assert seen["cache_files"] and seen["cache_exists_during_bake"] is True
+    assert seen["table_type"] is MemoryMappedTable
+    assert not os.path.exists(seen["cache_files"][0]["filename"])
+
+    loaded = load_from_disk(str(out))["train"]
+    assert loaded["input_ids"] == expected["input_ids"]
+    assert loaded["seq_lengths"] == expected["seq_lengths"]
+
+    monkeypatch.setattr(prepare_dataset_tool, "bake", real_bake)
+    monkeypatch.setattr(prepare_dataset_tool, "_find_direct_parquet_path", lambda _a, _c: None)
+    out_forked = tmp_path / "out_gemma_forked"
+    prepare_dataset_tool.run_dataset_preparation(
+        prepare_dataset_tool.PrepareDatasetArguments(input=str(pq_path), output=str(out_forked)), cfg
+    )
+    direct_meta = json.loads((out / "metadata.json").read_text())
+    forked_meta = json.loads((out_forked / "metadata.json").read_text())
+    direct_meta.pop("created_at")
+    forked_meta.pop("created_at")
+    assert direct_meta == forked_meta
+
+
+@pytest.mark.parametrize("image_col", ["image", "images", "pixel_values"])
+def test_direct_parquet_refuses_unconsumed_image_columns(tmp_path, monkeypatch, image_col):
+    """Unconsumed image columns in a local Parquet file are rejected from its schema before reading data."""
+    pq_path = tmp_path / f"with_{image_col}.parquet"
+    pq.write_table(pa.table({"text": ["hello", "world"], image_col: [b"x", b"y"]}), pq_path)
+    _stub_prep_env(monkeypatch, tmp_path, _make_fast_bpe_tokenizer(native=True))
+    monkeypatch.setattr(
+        prepare_dataset_tool.pq,
+        "read_table",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("read_table must not run when schema is refused")),
+    )
+    cfg = PreprocessingConfig(model_name_or_path="dummy", mode="text", max_length=64, pack_sequences=True, num_proc=2)
+    args = prepare_dataset_tool.PrepareDatasetArguments(input=str(pq_path), output=str(tmp_path / "out"))
+    with pytest.raises(ValueError, match="carries the image column"):
+        prepare_dataset_tool.run_dataset_preparation(args, cfg)
+
+
+def test_direct_parquet_refuses_missing_text_field(tmp_path, monkeypatch):
+    """A local Parquet file lacking ``text_field`` fails loud from its schema before reading data."""
+    pq_path = tmp_path / "no_text.parquet"
+    pq.write_table(pa.table({"body": ["hello", "world"]}), pq_path)
+    _stub_prep_env(monkeypatch, tmp_path, _make_fast_bpe_tokenizer(native=True))
+    monkeypatch.setattr(
+        prepare_dataset_tool.pq,
+        "read_table",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("read_table must not run when text_field is missing")),
+    )
+    cfg = PreprocessingConfig(model_name_or_path="dummy", mode="text", max_length=64, pack_sequences=True, num_proc=2)
+    args = prepare_dataset_tool.PrepareDatasetArguments(input=str(pq_path), output=str(tmp_path / "out"))
+    with pytest.raises(ValueError, match="text_field='text' names a column"):
+        prepare_dataset_tool.run_dataset_preparation(args, cfg)
+
+
+def test_direct_parquet_propagates_reader_error_and_joins_reader_on_tokenizer_error(tmp_path, monkeypatch):
+    """Reader-thread exceptions propagate to the caller, and tokenizer errors still join the reader thread."""
+    pq_path = tmp_path / "err.parquet"
+    pq.write_table(pa.table({"text": ["hello", "world"]}), pq_path)
+    tok = _make_fast_bpe_tokenizer(native=True)
+    _stub_prep_env(monkeypatch, tmp_path, tok)
+    cfg = PreprocessingConfig(model_name_or_path="dummy", mode="text", max_length=64, pack_sequences=True, num_proc=2)
+    args = prepare_dataset_tool.PrepareDatasetArguments(input=str(pq_path), output=str(tmp_path / "out"))
+
+    monkeypatch.setattr(
+        prepare_dataset_tool.pq, "read_table", lambda *a, **k: (_ for _ in ()).throw(OSError("corrupt parquet"))
+    )
+    with pytest.raises(OSError, match="corrupt parquet"):
+        prepare_dataset_tool.run_dataset_preparation(args, cfg)
+
+    started, finished = threading.Event(), threading.Event()
+    real_read_table = pq.read_table
+
+    def _slow_read(source, columns=None, **kwargs):
+        started.set()
+        time.sleep(0.05)
+        try:
+            return real_read_table(source, columns=columns, **kwargs)
+        finally:
+            finished.set()
+
+    def _failing_tok(_cfg):
+        assert started.wait(timeout=5.0)
+        raise RuntimeError("tokenizer load failed")
+
+    monkeypatch.setattr(prepare_dataset_tool.pq, "read_table", _slow_read)
+    monkeypatch.setattr(prepare_dataset_tool, "load_tokenizer", _failing_tok)
+    with pytest.raises(RuntimeError, match="tokenizer load failed"):
+        prepare_dataset_tool.run_dataset_preparation(args, cfg)
+    assert finished.is_set(), "reader thread must be joined before tokenizer error unwinds"
+
+
+@pytest.mark.parametrize("ext", [".json", ".csv"])
+def test_local_json_and_csv_stay_on_forked_path(tmp_path, monkeypatch, ext):
+    """Non-Parquet local data files (``.json``, ``.csv``) continue using the forked ``load_input_dataset`` path."""
+    data_path = tmp_path / f"sample{ext}"
+    if ext == ".json":
+        data_path.write_text("\n".join(json.dumps({"text": f"alpha beta {i}"}) for i in range(8)) + "\n")
+    else:
+        data_path.write_text("text\n" + "\n".join(f"alpha beta {i}" for i in range(8)) + "\n")
+
+    tok = _make_fast_bpe_tokenizer(native=True)
+    _stub_prep_env(monkeypatch, tmp_path, tok)
+    monkeypatch.setattr(
+        prepare_dataset_tool.pq,
+        "read_table",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("direct parquet path must not run for non-parquet")),
+    )
+    ctx = multiprocessing.get_context("fork")
+    forked_called = ctx.Event()
+    real_load = prepare_dataset_tool.load_input_dataset
+
+    def _spy_load(a):
+        forked_called.set()
+        return real_load(a)
+
+    monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", _spy_load)
+    cfg = PreprocessingConfig(model_name_or_path="dummy", mode="text", max_length=64, pack_sequences=True, num_proc=2)
+    out = tmp_path / f"out_{ext.lstrip('.')}"
+    args = prepare_dataset_tool.PrepareDatasetArguments(input=str(data_path), output=str(out))
+    prepare_dataset_tool.run_dataset_preparation(args, cfg)
+
+    assert forked_called.is_set()
+    assert load_preprocessed_metadata(str(out)) is not None
+    assert len(load_from_disk(str(out))["train"]) > 0
 
 
 if __name__ == "__main__":

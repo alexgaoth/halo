@@ -8,18 +8,19 @@ from __future__ import annotations
 import copy
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
 import pytest
 from datasets import Dataset
-from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, trainers
+from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
 
 import halo.data.pipeline.coordinated_map as coordinated_map_mod
 import halo.data.preprocessed.tokenization as tokenization_mod
-from halo.data.bpe.encoder import QWEN2_PATTERN, resolve_cached_encoder_key
+from halo.data.bpe.encoder import QWEN2_PATTERN, resolve_cached_encoder, resolve_cached_encoder_key
 from halo.data.pipeline import map_cache_key
 from halo.data.pipeline.coordinated_map import (
     _PACK_BATCH_ROWS,
@@ -500,6 +501,235 @@ def test_fused_cache_key_isolation_reuse_stamp_and_no_unfingerprintable_warning(
     fused_cached = preprocess_dataset(ds, bpe_tokenizer, cfg_bfd)["train"]
     _assert_datasets_identical(fused_cached, fused_bfd)
     assert getattr(fused_cached, CACHE_KEY_ATTR) == getattr(fused_bfd, CACHE_KEY_ATTR)
+
+
+@pytest.fixture(scope="module")
+def qwen2_nfc_tokenizer() -> PreTrainedTokenizerFast:
+    """In-memory Qwen2-regex BPE tokenizer with NFC normalizer to test threaded NFC + added-token fallbacks."""
+    backend = Tokenizer(models.BPE())
+    backend.normalizer = normalizers.NFC()
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(QWEN2_PATTERN), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    backend.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=512,
+        special_tokens=[_EOS, "<|pad|>"],
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+    )
+    backend.train_from_iterator(_CORPUS, trainer)
+    tok = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token=_EOS, pad_token="<|pad|>")
+    assert resolve_cached_encoder_key(tok) is not None, "test setup: qwen2_nfc_tokenizer must hit native BPE"
+    return tok
+
+
+def _mixed_native_with_fallbacks(kept_count: int, *, seed: int) -> list[str | None]:
+    """Corpus with scattered nulls/empties, NFC-decomposed Unicode, and added tokens across multi-block spans."""
+    base = _mixed_with_drops(kept_count, seed=seed)
+    out: list[str | None] = []
+    seen = 0
+    for item in base:
+        if item is None or item == "":
+            out.append(item)
+            continue
+        if seen % 17 == 0:
+            out.append(f"cafe\u0301 hangul \u1100\u1161 {item}")
+        elif seen % 23 == 0:
+            out.append(f"prefix {_EOS} middle <|pad|> {item}")
+        else:
+            out.append(item)
+        seen += 1
+    return out
+
+
+@pytest.mark.parametrize("strategy", ["bfd", "bfd_split"])
+@pytest.mark.parametrize("num_proc", [1, 8, 16])
+def test_native_threaded_fused_matches_two_step_with_fallbacks_drops_and_in_memory(
+    qwen2_nfc_tokenizer, tmp_path, monkeypatch, strategy, num_proc
+):
+    """In-process native fused pack matches two-step TRL across 2,503 kept rows with nulls/empties, NFC and
+    added-token fallbacks, in-memory Dataset (no cache_files), num_proc=1 (no thread pool), and 8/16 threads."""
+    rows = _mixed_native_with_fallbacks(2_503, seed=41)
+    mem_ds = Dataset.from_dict({"text": rows})
+    assert not mem_ds.cache_files
+    cfg = PreprocessingConfig(
+        model_name_or_path="fake/qwen2-nfc",
+        mode="text",
+        max_length=64,
+        pack_sequences=True,
+        packing_strategy=strategy,
+        num_proc=num_proc,
+    )
+    assert uses_fused_text_pack(mem_ds, qwen2_nfc_tokenizer, cfg)
+
+    ref = _two_step_reference(mem_ds, qwen2_nfc_tokenizer, cfg, tmp_path / f"ref_{strategy}_{num_proc}", monkeypatch)
+
+    if num_proc == 1:
+
+        class _ForbidPool:
+            def __init__(self, *args, **kwargs):
+                raise AssertionError("num_proc=1 must run in-process without creating a ThreadPoolExecutor")
+
+        monkeypatch.setattr(coordinated_map_mod, "ThreadPoolExecutor", _ForbidPool)
+
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / f"native_{strategy}_{num_proc}"))
+    actual = preprocess_dataset(mem_ds, qwen2_nfc_tokenizer, cfg)["train"]
+    _assert_datasets_identical(actual, ref)
+    assert not actual.cache_files
+
+
+@pytest.mark.parametrize("kept_count", [350, 1_450], ids=["one-block", "two-blocks"])
+def test_native_threaded_fewer_blocks_than_threads_and_indexed_dataset(
+    qwen2_nfc_tokenizer, tmp_path, monkeypatch, kept_count
+):
+    """num_proc > blocks (16 threads on 1 or 2 blocks) and sliced/reversed ``_indices`` match two-step bit-for-bit."""
+    rows = _mixed_native_with_fallbacks(kept_count, seed=53)
+    mem_ds = Dataset.from_dict({"text": rows})
+    indexed = mem_ds.select(list(range(len(mem_ds) - 1, -1, -2)))
+    assert indexed._indices is not None
+
+    cfg = PreprocessingConfig(
+        model_name_or_path="fake/qwen2-nfc",
+        mode="text",
+        max_length=48,
+        pack_sequences=True,
+        packing_strategy="bfd_split",
+        num_proc=16,
+    )
+    for label, target in (("plain", mem_ds), ("indexed", indexed)):
+        ref = _two_step_reference(
+            target, qwen2_nfc_tokenizer, cfg, tmp_path / f"ref_{kept_count}_{label}", monkeypatch
+        )
+        monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / f"nat_{kept_count}_{label}"))
+        actual = preprocess_dataset(target, qwen2_nfc_tokenizer, cfg)["train"]
+        _assert_datasets_identical(actual, ref)
+
+
+def test_native_threaded_contracts_format_logs_stamp_and_exception_propagation(
+    qwen2_nfc_tokenizer, tmp_path, monkeypatch, caplog
+):
+    """Native threaded path preserves OperationClock log lines, format restoration, cache-key stamp, drop counts,
+    kept-count mismatch RuntimeError, and loud thread exception propagation."""
+    rows = _mixed_native_with_fallbacks(1_200, seed=61)
+    ds = Dataset.from_dict({"text": rows}).with_format("torch")
+    cfg = PreprocessingConfig(
+        model_name_or_path="fake/qwen2-nfc",
+        mode="text",
+        max_length=64,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        num_proc=4,
+    )
+
+    reported: list[tuple[int, int, str]] = []
+    monkeypatch.setattr(
+        tokenization_mod, "report_rejected_rows", lambda orig, kept, ctx: reported.append((orig, kept, ctx))
+    )
+    with caplog.at_level(logging.INFO, logger="halo"):
+        packed = preprocess_dataset(ds, qwen2_nfc_tokenizer, cfg)["train"]
+
+    assert packed.format["type"] == "torch"
+    assert isinstance(getattr(packed, CACHE_KEY_ATTR, None), str)
+    assert len(reported) == 1 and reported[0][:2] == (len(rows), 1_200)
+    op_matches = [_OPERATION_LOG_RE.match(rec.getMessage()) for rec in caplog.records]
+    op_events = [(m["operation"], m["end"]) for m in op_matches if m is not None]
+    assert any("tokenizing and packing train" in op and end == "..." for op, end in op_events)
+    assert any("tokenizing and packing train" in op and end == " completed" for op, end in op_events)
+
+    # Thread exception propagates loudly (no silent fallback).
+    enc_key = resolve_cached_encoder_key(qwen2_nfc_tokenizer)
+    enc = resolve_cached_encoder(enc_key, qwen2_nfc_tokenizer)
+    assert enc is not None
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("injected native thread failure")
+
+    monkeypatch.setattr(enc, "encode_and_pack_arrow_block", _boom)
+    with pytest.raises(RuntimeError, match="injected native thread failure"):
+        preprocess_dataset(ds, qwen2_nfc_tokenizer, cfg)
+
+
+def test_native_encoder_worker_state_concurrent_fallbacks(qwen2_nfc_tokenizer):
+    """16 threads sharing one Encoder via worker_state() produce exact output and accurate fallback counters."""
+    enc_key = resolve_cached_encoder_key(qwen2_nfc_tokenizer)
+    enc = resolve_cached_encoder(enc_key, qwen2_nfc_tokenizer)
+    assert enc is not None
+    enc.reset_stats()
+
+    docs = [
+        "hello world 12345",
+        "cafe\u0301 decomposed \u1100\u1161",
+        f"with special {_EOS} and <|pad|>",
+        "plain ascii sentence for fast path",
+    ] * 8
+    arr = pa.array(docs, type=pa.string())
+    eos_id = qwen2_nfc_tokenizer.eos_token_id
+    expected = enc.encode_and_pack_arrow_block(arr, eos_id=eos_id, seq_length=32, strategy="bfd")
+    enc.reset_stats()
+
+    def _worker(_idx: int) -> pa.Table:
+        with enc.worker_state() as state:
+            return enc.encode_and_pack_arrow_block(
+                arr, eos_id=eos_id, seq_length=32, strategy="bfd", expected_kept=len(docs), state_handle=state
+            )
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        results = list(pool.map(_worker, range(16)))
+
+    for tbl in results:
+        assert tbl.equals(expected)
+    assert enc.total_docs == 16 * len(docs)
+    assert enc.fallback_docs == 16 * 8  # 8 added-token docs per batch route to HF
+
+
+def test_native_threaded_follower_rank_caps_worker_threads(qwen2_nfc_tokenizer, monkeypatch):
+    """Follower ranks cap native threads to ``max(1, num_proc // local_world_size)`` and pack every block identically."""
+    rows = _mixed_native_with_fallbacks(3_200, seed=71)
+    ds = Dataset.from_dict({"text": rows})
+    cfg_8 = PreprocessingConfig(
+        model_name_or_path="fake/qwen2-nfc",
+        mode="text",
+        max_length=64,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        num_proc=8,
+    )
+    expected = preprocess_dataset(ds, qwen2_nfc_tokenizer, cfg_8)["train"]
+
+    pool_sizes: list[int] = []
+    real_executor = ThreadPoolExecutor
+
+    class _SpyExecutor(real_executor):
+        def __init__(self, max_workers=None, **kwargs):
+            pool_sizes.append(max_workers)
+            super().__init__(max_workers=max_workers, **kwargs)
+
+    monkeypatch.setattr(coordinated_map_mod, "is_fs_load_rank", lambda: False)
+    monkeypatch.setattr(coordinated_map_mod, "get_local_world_size", lambda: 4)
+    monkeypatch.setattr(coordinated_map_mod, "run_load_rank_first", lambda work, _op: work())
+    monkeypatch.setattr(coordinated_map_mod, "ThreadPoolExecutor", _SpyExecutor)
+
+    # num_proc=8 on 4 local ranks -> 2 threads.
+    actual_8 = preprocess_dataset(ds, qwen2_nfc_tokenizer, cfg_8)["train"]
+    assert pool_sizes == [2]
+    _assert_datasets_identical(actual_8, expected)
+
+    # num_proc=2 on 4 local ranks -> effective_proc=1 -> no pool created, all 4 blocks still packed.
+    pool_sizes.clear()
+    cfg_2 = PreprocessingConfig(
+        model_name_or_path="fake/qwen2-nfc",
+        mode="text",
+        max_length=64,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        num_proc=2,
+    )
+    actual_2 = preprocess_dataset(ds, qwen2_nfc_tokenizer, cfg_2)["train"]
+    assert pool_sizes == []
+    _assert_datasets_identical(actual_2, expected)
 
 
 if __name__ == "__main__":

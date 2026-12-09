@@ -275,12 +275,20 @@ width of `input_ids` (`int32`).
 
 For unmodified fast tokenizers on the allowlisted byte-level BPE pipelines (`NFC` or null normalizer, Qwen2, o200k or
 tekken regex split with `ByteLevel`, plain BPE with optional `ignore_merges`; `halo/data/bpe/encoder.py`), the batched
-text path uses a native C++ encoder. On a non-VLM `--mode text` bake with the `hf` backend, `warm_native_bpe_build`
-starts the `g++` build into `$XDG_CACHE_HOME` or `$TMPDIR` while the tokenizer and dataset load, and
-`build_shared_library` collects the result (or compiles lazily on other paths) before verifying parity against the HF
-backend. `run_dataset_preparation` loads the input dataset in a forked child process, which sends the memory-mapped
-`DatasetDict` back over a pipe, while the parent loads the tokenizer or processor and builds the native encoder; the
-child is reaped before any worker pool forks. Within that call, `tokenizer_memo_scope` (`halo/data/tokenizer_memo.py`)
+text path uses a native C++ encoder whose sources compile in parallel per translation unit (`g++ -c` then `g++ -shared`,
+keyed by every source/header file, per-unit flags, and compiler version) and parse `backend.to_str()` UTF-8 bytes
+directly in C++ to validate the pipeline, construct the BPE tables, and extract parity-probe tokens (adding Python
+`unicodedata.normalize("NFC", ...)` variants for any non-ASCII normalized added tokens under an `NFC` normalizer). On a
+non-VLM `--mode text` bake with the `hf` backend, `warm_native_bpe_build` starts the parallel build in a per-attempt
+staging directory under `$XDG_CACHE_HOME` or `$TMPDIR` while the tokenizer and dataset load, and `build_shared_library`
+collects the result (or compiles lazily on other paths) before verifying parity against the HF backend. For a local
+`.parquet` file under non-VLM `--mode text --pack_sequences` (`bfd` or `bfd_split`, EOS appended, `hf` backend, no
+`--test_size`), `run_dataset_preparation` validates the Parquet schema up front (refusing unconsumed image
+columns and missing declared columns) and reads the projected columns via PyArrow on a worker thread overlapped with
+tokenizer and native-BPE setup; native-BPE runs stay in memory with a deterministic fingerprint, while unsupported
+tokenizers spill once to a single scratch Arrow file so the forked fused path can memory-map it. Every other input
+loads in a forked child process, which sends the memory-mapped `DatasetDict` back over a pipe while the parent loads
+the tokenizer or processor and builds the native encoder; the child is reaped before any worker pool forks. Within that call, `tokenizer_memo_scope` (`halo/data/tokenizer_memo.py`)
 reads each tokenizer's `backend.to_str()` and `len(tokenizer)` once and clears them on exit. When a batch carries a
 non-null Arrow `string` or `large_string` column, the encoder reads its UTF-8 and offset buffers directly, applies
 truncation and EOS append in C++ into Python-owned buffers, splices any per-document fallback rows, and returns a
@@ -297,12 +305,16 @@ and every source column removed, `--mode text` cuts byte-balanced contiguous wor
 (`coordinated_map(balance_column=...)`) so skewed document lengths do not stall one worker.
 
 The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
-packs whole batches and the artifact holds the same rows at any worker count. On a disk-backed string split with
-multiple workers, `--mode text --pack_sequences` under `bfd` or `bfd_split` with EOS appended fuses tokenization and
-packing into one byte-balanced worker pool cut on 1000-kept-row boundaries (`tokenize_and_pack_text_dataset`), while
-`--no-append_eos`, `wrapped`, in-memory and single-worker runs take the two-step tokenize then `coordinated_pack` path.
-Packed rows store no `attention_mask` (the packing collator builds its own and drops it), so a packed full-sequence text
-artifact holds `input_ids` and `seq_lengths` alone, about 4 bytes per token.
+packs whole batches and the artifact holds the same rows at any worker count. Under `--mode text --pack_sequences`
+with `bfd` or `bfd_split` and EOS appended, `tokenize_and_pack_text_dataset` fuses tokenization and packing on
+byte-balanced cuts aligned to 1000-kept-row boundaries. When the native C++ BPE encoder applies, it runs in-process
+across up to `--num_proc` threads (capped to `max(1, num_proc // local_world_size)` on follower ranks; no thread pool
+at 1) over shared read-only BPE tables with per-thread encoder state and a C++ port of TRL's `_pack_bfd`, returning one
+in-memory Arrow table with a deterministic cache-key fingerprint without writing intermediate shards (disk-backed and
+in-memory splits alike). Other tokenizers on a disk-backed string split with multiple workers use a single forked
+worker pool, while `--no-append_eos`, `wrapped`, and non-native in-memory or single-worker runs take the two-step
+tokenize then `coordinated_pack` path. Packed rows store no `attention_mask` (the packing collator builds its own and
+drops it), so a packed full-sequence text artifact holds `input_ids` and `seq_lengths` alone, about 4 bytes per token.
 
 Hub and S3 `--overwrite` both delete the marker first and re-upload it after the payload, so an
 interrupted upload reads as raw (a loud failure) instead of as a silently truncated preprocessed
