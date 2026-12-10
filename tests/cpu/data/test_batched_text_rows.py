@@ -18,11 +18,13 @@ from halo.data.bpe import encoder as bpe_encoder
 from halo.data.bpe.encoder import (
     QWEN2_PATTERN,
     Encoder,
+    resolve_cached_encoder,
     resolve_cached_encoder_key,
     supports_fast_batch_encode,
 )
+from halo.data.pipeline import coordinated_map as coordinated_map_mod
 from halo.data.pipeline import map_cache_key, text_rows
-from halo.data.pipeline.map_cache_key import map_cache_file_name
+from halo.data.pipeline.map_cache_key import CACHE_KEY_ATTR, map_cache_file_name
 from halo.data.pipeline.text_rows import build_text_row_processor
 from halo.data.preprocessed import tokenization
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -639,6 +641,7 @@ def _assert_native_matches_hf(
 
     monkeypatch.setattr(text_rows, "_resize_bpe_cache", orig_resize)
     monkeypatch.setattr(text_rows, "resolve_cached_encoder_key", lambda tok: None)
+    monkeypatch.setattr(tokenization, "resolve_cached_encoder_key", lambda tok: None)
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf"))
     hf_out = tokenize_dataset(dataset, tokenizer, config)
 
@@ -950,12 +953,351 @@ def test_native_arrow_io_end_to_end_tokenize_dataset(qwen2_tokenizer, pack_seque
         assert arrow_calls, "Expected non-null tokenize_dataset to invoke encode_arrow_batch"
 
     monkeypatch.setattr(text_rows, "resolve_cached_encoder_key", lambda tok: None)
+    monkeypatch.setattr(tokenization, "resolve_cached_encoder_key", lambda tok: None)
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_ref"))
     hf_out = tokenize_dataset(dataset, qwen2_tokenizer, config)
 
     assert native_out.column_names == hf_out.column_names
     assert native_out.data.schema == hf_out.data.schema
     assert native_out[:] == hf_out[:]
+
+
+@pytest.mark.parametrize("pack_sequences", [False, True], ids=["unpacked", "packed"])
+@pytest.mark.parametrize("append_eos", [True, False], ids=["eos_on", "eos_off"])
+@pytest.mark.parametrize("num_proc", [1, 4], ids=["threads1", "threads4"])
+def test_threaded_native_text_map_matches_coordinated_map(
+    qwen2_tokenizer, pack_sequences, append_eos, num_proc, tmp_path, monkeypatch, caplog
+):
+    """Multi-block threaded native text tokenization matches ``coordinated_map`` byte-for-byte across
+    over-``max_length`` truncation, empty/null drops, shuffled ``_indices``, ``append_eos`` on/off,
+    unpacked and packed schemas, single cache file, and ``OperationClock`` map logs."""
+    long_doc = " ".join(["The quick brown fox jumps over the lazy dog."] * 12)
+    base_rows: list[str | None] = [
+        "",
+        None,
+        long_doc,
+        "Short.",
+        f"before {_SPECIAL} middle {_ADDED} after",
+        "combining mark e\u0301 and \u1100\u1161",
+        "Ünïcodé — em—dash… quotes and emoji 🚀🔥 日本語",
+        "",
+        None,
+    ]
+    # >2x _NATIVE_TEXT_BLOCK_ROWS so multi-thread streaming spans multiple blocks and exercises ordering.
+    raw = (base_rows * 140)[:1210]
+    dataset = Dataset.from_dict({"text": raw, "extra": list(range(len(raw)))}).shuffle(seed=42).select(range(1150))
+    assert dataset._indices is not None
+
+    config = PreprocessingConfig(
+        model_name_or_path="fake/qwen2",
+        mode="text",
+        max_length=16,
+        pack_sequences=pack_sequences,
+        append_eos=append_eos,
+        num_proc=num_proc,
+    )
+
+    native_calls: list[int] = []
+    cmap_calls: list[int] = []
+    orig_native = tokenization.coordinated_native_text_map
+    orig_cmap = tokenization.coordinated_map
+
+    def _spy_native(*args, **kwargs):
+        native_calls.append(1)
+        return orig_native(*args, **kwargs)
+
+    def _spy_cmap(*args, **kwargs):
+        cmap_calls.append(1)
+        return orig_cmap(*args, **kwargs)
+
+    monkeypatch.setattr(tokenization, "coordinated_native_text_map", _spy_native)
+    monkeypatch.setattr(tokenization, "coordinated_map", _spy_cmap)
+
+    native_cache = tmp_path / "native_cache"
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(native_cache))
+    with caplog.at_level(logging.INFO, logger="halo.data.pipeline.coordinated_map"):
+        native_out = tokenize_dataset(dataset, qwen2_tokenizer, config, "train")
+
+    assert native_calls == [1] and cmap_calls == []
+    assert len(native_out.cache_files) == 1
+    assert native_out.cache_files[0]["filename"].startswith(str(native_cache))
+    assert getattr(native_out, CACHE_KEY_ATTR, None) == os.path.basename(native_out.cache_files[0]["filename"])
+
+    map_logs = [rec.message for rec in caplog.records]
+    assert any("[map operation (tokenizing train)] Main (rank 0)..." in m for m in map_logs)
+    assert any("[map operation (tokenizing train)] Main (rank 0) completed" in m for m in map_logs)
+
+    # Reference through coordinated_map (native encoder disabled on both tokenization and text_rows).
+    monkeypatch.setattr(tokenization, "resolve_cached_encoder_key", lambda tok: None)
+    monkeypatch.setattr(text_rows, "resolve_cached_encoder_key", lambda tok: None)
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cmap_cache"))
+    ref_out = tokenize_dataset(dataset, qwen2_tokenizer, config, "train")
+
+    assert cmap_calls == [1]
+    assert native_out.column_names == ref_out.column_names
+    assert native_out.features == ref_out.features
+    assert native_out.data.schema == ref_out.data.schema
+    assert native_out.format == ref_out.format
+    assert len(native_out) == len(ref_out)
+    for col in ref_out.column_names:
+        for idx, (got_row, exp_row) in enumerate(zip(native_out[col], ref_out[col], strict=True)):
+            assert got_row == exp_row, f"Mismatch in column {col!r} at row {idx}"
+    if not pack_sequences:
+        assert max(len(ids) for ids in native_out["input_ids"]) <= config.max_length
+    if append_eos:
+        assert all(ids[-1] == qwen2_tokenizer.eos_token_id for ids in native_out["input_ids"])
+    else:
+        assert any(ids[-1] != qwen2_tokenizer.eos_token_id for ids in native_out["input_ids"])
+
+
+def test_threaded_native_text_map_reuses_cache_file(qwen2_tokenizer, tmp_path, monkeypatch):
+    """A second ``tokenize_dataset`` call with identical inputs loads the cached Arrow file without re-encoding;
+    changing ``max_length`` or ``append_eos`` misses the cache and re-encodes."""
+    dataset = Dataset.from_dict({"text": ["The quick brown fox jumps over the lazy dog.", "", "Short."] * 20})
+    config = PreprocessingConfig(
+        model_name_or_path="fake/qwen2", mode="text", max_length=16, pack_sequences=False, num_proc=2
+    )
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "shared_cache"))
+
+    encode_calls: list[int] = []
+    orig_arrow = Encoder.encode_arrow_batch
+
+    def _rec_arrow(self, arr, **kwargs):
+        encode_calls.append(len(arr))
+        return orig_arrow(self, arr, **kwargs)
+
+    monkeypatch.setattr(Encoder, "encode_arrow_batch", _rec_arrow)
+
+    first = tokenize_dataset(dataset, qwen2_tokenizer, config, "train")
+    assert len(encode_calls) >= 1
+    first_calls = len(encode_calls)
+
+    second = tokenize_dataset(dataset, qwen2_tokenizer, config, "train")
+    assert len(encode_calls) == first_calls, "Expected cache hit on identical second call"
+    assert first.cache_files == second.cache_files
+    assert getattr(first, CACHE_KEY_ATTR) == getattr(second, CACHE_KEY_ATTR)
+    assert first.data.schema == second.data.schema
+    assert first[:] == second[:]
+
+    # Changing append_eos must miss cache and produce different rows.
+    no_eos_config = PreprocessingConfig(
+        model_name_or_path="fake/qwen2",
+        mode="text",
+        max_length=16,
+        pack_sequences=False,
+        append_eos=False,
+        num_proc=2,
+    )
+    third = tokenize_dataset(dataset, qwen2_tokenizer, no_eos_config, "train")
+    assert len(encode_calls) > first_calls
+    assert third.cache_files != first.cache_files
+    assert third["input_ids"] != first["input_ids"]
+
+
+def test_threaded_native_text_map_preserves_format_drops_empty_split_and_scales_follower_threads(
+    qwen2_tokenizer, tmp_path, monkeypatch
+):
+    """Preserves dataset format, rejects all-dropped splits, handles ``eos_token_id=None`` and ``max_length=0``,
+    and scales follower-rank thread counts by ``local_world_size``."""
+    # 1) Format preservation (torch format).
+    ds = Dataset.from_dict({"text": ["The quick brown fox.", "Short."]}).with_format("torch")
+    cfg = PreprocessingConfig(
+        model_name_or_path="fake/qwen2", mode="text", max_length=16, pack_sequences=False, num_proc=2
+    )
+    out = tokenize_dataset(ds, qwen2_tokenizer, cfg, "train")
+    assert out.format["type"] == "torch"
+    assert out.format["columns"] == ["input_ids", "attention_mask"]
+
+    # 2) All-null/empty split fails loud via _report_dropped_rows.
+    all_empty = Dataset.from_dict({"text": ["", None, ""]})
+    with pytest.raises(ValueError, match="Every example in the 'train' split was dropped"):
+        tokenize_dataset(all_empty, qwen2_tokenizer, cfg, "train")
+
+    # 3) max_length=0 with append_eos=False drops every post-truncation empty row and fails loud.
+    zero_cfg = PreprocessingConfig(
+        model_name_or_path="fake/qwen2", mode="text", max_length=0, pack_sequences=False, append_eos=False, num_proc=2
+    )
+    with pytest.raises(ValueError, match="Every example in the 'train' split was dropped"):
+        tokenize_dataset(Dataset.from_dict({"text": ["hello", "world"]}), qwen2_tokenizer, zero_cfg, "train")
+
+    # 4) Follower-rank thread count scales down by local_world_size.
+    seen_num_proc: list[int] = []
+    orig_write = coordinated_map_mod._write_native_text_cache
+
+    def _spy_write(*args, **kwargs):
+        seen_num_proc.append(kwargs["num_proc"])
+        return orig_write(*args, **kwargs)
+
+    monkeypatch.setattr(coordinated_map_mod, "_write_native_text_cache", _spy_write)
+    monkeypatch.setattr(coordinated_map_mod, "is_fs_load_rank", lambda: False)
+    monkeypatch.setattr(coordinated_map_mod, "get_local_world_size", lambda: 4)
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "follower_cache"))
+    follower_cfg = PreprocessingConfig(
+        model_name_or_path="fake/qwen2", mode="text", max_length=16, pack_sequences=False, num_proc=8
+    )
+    tokenize_dataset(Dataset.from_dict({"text": ["The quick brown fox.", "Short."]}), qwen2_tokenizer, follower_cfg)
+    assert seen_num_proc == [2]
+
+
+def test_threaded_native_text_map_falls_back_to_coordinated_map_for_unsupported_configs(
+    qwen2_tokenizer, bpe_tokenizer, tmp_path, monkeypatch
+):
+    """Non-native tokenizers, unsupported tokenizer overrides, non-string text columns, chat mode, and
+    ``train_on_completions_only`` stay on ``coordinated_map``."""
+    native_calls: list[int] = []
+    cmap_calls: list[int] = []
+    orig_native = tokenization.coordinated_native_text_map
+    orig_cmap = tokenization.coordinated_map
+
+    def _spy_native(*args, **kwargs):
+        native_calls.append(1)
+        return orig_native(*args, **kwargs)
+
+    def _spy_cmap(*args, **kwargs):
+        cmap_calls.append(1)
+        return orig_cmap(*args, **kwargs)
+
+    monkeypatch.setattr(tokenization, "coordinated_native_text_map", _spy_native)
+    monkeypatch.setattr(tokenization, "coordinated_map", _spy_cmap)
+
+    ds = Dataset.from_dict({"text": ["The quick brown fox.", "Short."]})
+
+    # 1) Non-native tokenizer.
+    tokenize_dataset(
+        ds,
+        bpe_tokenizer,
+        PreprocessingConfig(model_name_or_path="fake/bpe", mode="text", max_length=16, num_proc=1),
+    )
+    assert native_calls == [] and len(cmap_calls) == 1
+
+    # 2) Unsupported tokenizer override (split_special_tokens=True).
+    split_tok = copy.deepcopy(qwen2_tokenizer)
+    split_tok.split_special_tokens = True
+    tokenize_dataset(
+        ds,
+        split_tok,
+        PreprocessingConfig(model_name_or_path="fake/qwen2", mode="text", max_length=16, num_proc=1),
+    )
+    assert native_calls == [] and len(cmap_calls) == 2
+
+    # 3) Non-string text column.
+    int_ds = Dataset.from_dict({"text": [1, 2, 3]})
+    with pytest.raises(ValueError, match="Every example in the 'train' split was dropped"):
+        tokenize_dataset(
+            int_ds,
+            qwen2_tokenizer,
+            PreprocessingConfig(model_name_or_path="fake/qwen2", mode="text", max_length=16, num_proc=1),
+        )
+    assert native_calls == [] and len(cmap_calls) == 3
+
+    # 4) train_on_completions_only=True stays on coordinated_map.
+    monkeypatch.setattr(tokenization, "_bake_labels", lambda tok_ds, *a, **kw: tok_ds)
+    monkeypatch.setattr(tokenization, "_reject_fully_masked_labels", lambda tok_ds, split: None)
+    cfg_comp = PreprocessingConfig(model_name_or_path="fake/qwen2", mode="text", max_length=16, num_proc=1)
+    cfg_comp.train_on_completions_only = True
+    tokenize_dataset(ds, qwen2_tokenizer, cfg_comp)
+    assert native_calls == [] and len(cmap_calls) == 4
+
+    # 5) Chat mode stays on coordinated_map.
+    chat_tok = copy.deepcopy(qwen2_tokenizer)
+    chat_tok.chat_template = "{% for m in messages %}{{ m['content'] }}{% endfor %}"
+    chat_ds = Dataset.from_dict({"prompt": [[{"role": "user", "content": "Short."}]]})
+    cfg_chat = PreprocessingConfig(
+        model_name_or_path="fake/qwen2",
+        mode="chat",
+        max_length=16,
+        num_proc=1,
+        train_on_completions_only=False,
+    )
+    tokenize_dataset(chat_ds, chat_tok, cfg_chat, eos_token_ids=frozenset({chat_tok.eos_token_id}))
+    assert native_calls == [] and len(cmap_calls) == 5
+
+
+def test_coordinated_native_text_map_cache_key_isolates_and_keys_native_params(qwen2_tokenizer, tmp_path, monkeypatch):
+    """Direct ``coordinated_native_text_map`` calls key every native parameter (so changing ``cap``, ``add_eos``,
+    ``truncate``, ``eos_id``, ``text_column``, or ``cache_key_extras`` with the same ``map_fn`` changes the cache file
+    name), isolate their cache namespace from ``coordinated_map``, and reject ignored kwargs."""
+    encoder_key = resolve_cached_encoder_key(qwen2_tokenizer)
+    assert encoder_key is not None
+    native_encoder = resolve_cached_encoder(encoder_key, qwen2_tokenizer)
+    assert native_encoder is not None
+
+    long_doc = " ".join(["The quick brown fox jumps over the lazy dog."] * 4)
+    dataset = Dataset.from_dict({"text": [long_doc, "Short."], "alt": ["Alpha beta gamma.", "Short."]})
+    features = Features({"input_ids": List(Value("int32")), "attention_mask": List(Value("int8"))})
+    proc = build_text_row_processor(
+        qwen2_tokenizer, max_length=16, append_eos=True, truncate=True, include_attention_mask=True
+    )
+    eos_id = qwen2_tokenizer.eos_token_id
+    assert eos_id is not None
+
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "direct_native"))
+
+    def _call(**overrides):
+        params = {
+            "text_column": "text",
+            "native_encoder": native_encoder,
+            "features": features,
+            "truncate": True,
+            "cap": 15,
+            "add_eos": True,
+            "eos_id": eos_id,
+            "include_attention_mask": True,
+            "desc": "tokenizing train",
+            "num_proc": 1,
+        }
+        params.update(overrides)
+        return coordinated_map_mod.coordinated_native_text_map(dataset, proc, **params)
+
+    base = _call()
+    base_key = getattr(base, CACHE_KEY_ATTR)
+
+    # Changing cap or add_eos with the exact same map_fn must produce a distinct cache file and output.
+    short_cap = _call(cap=4)
+    assert getattr(short_cap, CACHE_KEY_ATTR) != base_key
+    assert short_cap["input_ids"] != base["input_ids"]
+    assert max(len(ids) for ids in short_cap["input_ids"]) <= 5
+
+    no_eos = _call(add_eos=False)
+    assert getattr(no_eos, CACHE_KEY_ATTR) != base_key
+    assert no_eos["input_ids"] != base["input_ids"]
+    assert all(ids[-1] != eos_id for ids in no_eos["input_ids"])
+
+    # Every other native parameter and caller cache_key_extras also re-keys the cache file.
+    untruncated = _call(truncate=False)
+    assert getattr(untruncated, CACHE_KEY_ATTR) != base_key
+    assert len(untruncated["input_ids"][0]) > len(base["input_ids"][0])
+
+    alt_eos_id = eos_id + 1
+    alt_eos = _call(eos_id=alt_eos_id)
+    assert getattr(alt_eos, CACHE_KEY_ATTR) != base_key
+    assert all(ids[-1] == alt_eos_id for ids in alt_eos["input_ids"])
+
+    alt_col = _call(text_column="alt")
+    assert getattr(alt_col, CACHE_KEY_ATTR) != base_key
+    assert alt_col["input_ids"] != base["input_ids"]
+
+    with_extra = _call(cache_key_extras={"caller_tag": "v2"})
+    assert getattr(with_extra, CACHE_KEY_ATTR) != base_key
+
+    # Native cache filename must differ from coordinated_map's for the same map_fn, dataset, desc, and features.
+    cmap_out = coordinated_map_mod.coordinated_map(
+        dataset,
+        proc,
+        desc="tokenizing train",
+        num_proc=1,
+        batched=True,
+        remove_columns=list(dataset.column_names),
+        features=features,
+    )
+    assert getattr(cmap_out, CACHE_KEY_ATTR) != base_key
+    plain_cmap_key = map_cache_file_name("map", proc, dataset, "tokenizing train", {"features": features})
+    assert plain_cmap_key != base_key
+
+    # Ignored execution/map kwargs cannot silently enter the cache key.
+    for bad_kwarg in ({"keep_in_memory": True}, {"load_from_cache_file": False}, {"batch_size": 128}):
+        with pytest.raises(TypeError):
+            _call(**bad_kwarg)
 
 
 if __name__ == "__main__":

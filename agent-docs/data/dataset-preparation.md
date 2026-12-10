@@ -290,7 +290,7 @@ columns and missing declared columns) and reads the projected columns via PyArro
 tokenizer and native-BPE setup; native-BPE runs stay in memory with a deterministic fingerprint, while unsupported
 tokenizers spill once to a single scratch Arrow file so the forked fused path can memory-map it. Every other input
 loads in a forked child process, which sends the memory-mapped `DatasetDict` back over a pipe while the parent loads
-the tokenizer or processor and builds the native encoder; the child is reaped before any worker pool forks. Within that call, `tokenizer_memo_scope` (`halo/data/tokenizer_memo.py`)
+the tokenizer or processor and builds the native encoder; the child is reaped before any worker pool forks. Within that call (and standalone `tokenize_dataset` calls via a reentrant scope), `tokenizer_memo_scope` (`halo/data/tokenizer_memo.py`)
 reads each tokenizer's `backend.to_str()`, its UTF-8 bytes and sha256 digest, and `len(tokenizer)` once and clears them on exit. When a batch carries a
 non-null Arrow `string` or `large_string` column, the encoder reads its UTF-8 and offset buffers directly, applies
 truncation and EOS append in C++ into Python-owned buffers, splices any per-document fallback rows, and returns a
@@ -304,7 +304,11 @@ When `multiprocess` uses the `fork` start method, multi-worker maps hand workers
 no pickle payload (`_PickledOnceCallable`, `halo/data/pipeline/coordinated_map.py`). Under `spawn` or `forkserver`, the
 callable is pickled once per map and shared across worker tasks. On a disk-backed `Dataset` with more than one worker
 and every source column removed, `--mode text` cuts byte-balanced contiguous worker shards
-(`coordinated_map(balance_column=...)`) so skewed document lengths do not stall one worker.
+(`coordinated_map(balance_column=...)`) so skewed document lengths do not stall one worker. When the native C++ BPE
+encoder resolves on a non-VLM `--mode text` split without completion masking (`coordinated_native_text_map`),
+`tokenize_dataset` skips the forked worker pool, encodes blocks in-process across up to `--num_proc` threads (capped
+on follower ranks as in the fused path), and streams batches into one deterministically-keyed Arrow cache file under
+`HF_DATASETS_CACHE` so cache reuse and multi-rank loading hold.
 
 The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
 packs whole batches and the artifact holds the same rows at any worker count. Under `--mode text --pack_sequences`

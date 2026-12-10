@@ -791,16 +791,18 @@ class Encoder:
         add_eos: bool,
         eos_id: int | None,
         include_attention_mask: bool,
+        state_handle: int | None = None,
     ) -> pa.Table:
         """Encode a non-null ``string`` or ``large_string`` Arrow array directly into a ``pa.Table`` of ``input_ids``
         (and ``attention_mask`` when requested), dropping empty strings and empty post-truncation rows."""
+        handle = self._handle if state_handle is None else state_handle
         offsets, ids, _kept, needs_shrink = self._encode_arrow_arrays(
             arr,
             truncate=truncate,
             cap=cap,
             add_eos=add_eos,
             eos_id=eos_id,
-            handle=self._handle,
+            handle=handle,
         )
         if needs_shrink:
             total_tokens = int(offsets[-1])
