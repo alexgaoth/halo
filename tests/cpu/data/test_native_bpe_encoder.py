@@ -5,13 +5,16 @@ unsupported-pipeline rejections, parity-probe failure, and content-hashed build 
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import copy
 import ctypes
 import json
 import logging
 import os
+import shlex
+import shutil
+import signal
 import subprocess
-import threading
 import time
 from pathlib import Path
 
@@ -397,8 +400,8 @@ def test_build_cache_hits_and_concurrent_lock(tmp_path, monkeypatch):
         return orig_run(cmd, *args, **kwargs)
 
     def _forbid_compile_popen(cmd, *args, **kwargs):
-        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "g++":
-            raise AssertionError("g++ should not run on a warm build cache")
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] in {"g++", "/bin/sh"}:
+            raise AssertionError("build runner should not start on a warm build cache")
         return orig_popen(cmd, *args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", _forbid_compile_run)
@@ -609,14 +612,16 @@ def test_warm_native_bpe_build_unused_cleans_child_and_temp(tmp_path):
         assert handle is not None
         stage_dir = handle.stage_dir
         assert stage_dir is not None and stage_dir.is_dir()
-        procs = list(handle.procs)
-        assert len(procs) == len(bpe_encoder._TRANSLATION_UNITS)
+        assert (stage_dir / "build.sh").is_file()
+        proc = handle.proc
+        assert proc is not None
+        pgid = proc.pid
 
-    all_procs = list(handle.procs)
-    for proc in all_procs:
-        assert proc.poll() is not None
-        with pytest.raises(ProcessLookupError):
-            os.kill(proc.pid, 0)
+    assert proc.poll() is not None
+    with pytest.raises(ProcessLookupError):
+        os.kill(proc.pid, 0)
+    with pytest.raises(ProcessLookupError):
+        os.killpg(pgid, 0)
     assert not stage_dir.exists()
     assert not list(cache_dir.glob(".bpe_build_*"))
     assert not list(cache_dir.glob("*.so"))
@@ -1203,16 +1208,21 @@ def test_build_shared_library_cache_hit_aborts_matching_warm_build(tmp_path):
         assert pending is not None
         stage_dir = pending.stage_dir
         assert stage_dir is not None
+        proc = pending.proc
+        assert proc is not None
+        pgid = proc.pid
         target_so.write_bytes(b"fake-so")
         got = build_shared_library(cache_dir=tmp_path)
         assert got == target_so
         assert bpe_encoder._warm_build is None
-        assert all(p.poll() is not None for p in pending.procs)
+        assert proc.poll() is not None
+        with pytest.raises(ProcessLookupError):
+            os.killpg(pgid, 0)
         assert not stage_dir.exists()
 
 
 def test_build_shared_library_aborts_pending_on_exception(tmp_path, monkeypatch):
-    """An exception during finish() still aborts all g++ children and removes the staging directory."""
+    """An exception during finish() still aborts the build process group and removes the staging directory."""
     aborted: list[bpe_encoder._PendingBuild] = []
     orig_abort = bpe_encoder._PendingBuild.abort
 
@@ -1228,23 +1238,25 @@ def test_build_shared_library_aborts_pending_on_exception(tmp_path, monkeypatch)
     with pytest.raises(KeyboardInterrupt):
         build_shared_library(cache_dir=tmp_path)
     assert len(aborted) == 1
-    assert all(p.poll() is not None for p in aborted[0].procs)
+    proc = aborted[0].proc
+    assert proc is not None and proc.poll() is not None
+    with pytest.raises(ProcessLookupError):
+        os.killpg(proc.pid, 0)
     assert aborted[0].stage_dir is not None and not aborted[0].stage_dir.exists()
 
 
-def test_pending_build_start_cleans_up_on_thread_start_failure(tmp_path, monkeypatch):
-    """If the build thread fails to start, already-spawned g++ processes are reaped and stage_dir removed."""
+def test_pending_build_start_cleans_up_on_script_write_failure(tmp_path, monkeypatch):
+    """If writing build.sh fails in start(), stage_dir is removed cleanly."""
     target_dir, target_so, digest, src_dir = bpe_encoder._resolve_build_target(tmp_path)
     pending = bpe_encoder._PendingBuild(src_dir, target_dir, target_so, digest)
 
-    def _fail_thread_start(self):
-        raise RuntimeError("cannot start thread")
+    def _fail_write(self, stage_dir, out_so):
+        raise OSError("simulated disk full")
 
-    monkeypatch.setattr(threading.Thread, "start", _fail_thread_start)
-    with pytest.raises(RuntimeError, match="cannot start thread"):
+    monkeypatch.setattr(bpe_encoder._PendingBuild, "_write_build_script", _fail_write)
+    with pytest.raises(OSError, match="simulated disk full"):
         pending.start()
-    assert pending.procs
-    assert all(p.poll() is not None for p in pending.procs)
+    assert pending.proc is None
     assert pending.stage_dir is not None and not pending.stage_dir.exists()
 
 
@@ -1625,6 +1637,202 @@ def test_gemma4_cached_char_sp_parity():
         _assert_batch_and_arrow_parity(tok, enc, mixed, expected_hf_fallbacks=2)
     finally:
         enc.close()
+
+
+def test_native_bpe_exported_symbols_and_no_libstdcpp(tmp_path):
+    """Built shared library keeps -fvisibility=hidden with the exact 10 halo_* exports and no libstdc++ dep."""
+    so_path = bpe_encoder.build_shared_library(cache_dir=tmp_path)
+    nm = subprocess.run(
+        ["nm", "-D", "--defined-only", str(so_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    exported = {
+        line.split()[-1]
+        for line in nm.stdout.splitlines()
+        if len(line.split()) >= 3
+        and line.split()[1] in {"T", "W", "B", "D", "R"}
+        and not line.split()[-1].startswith("_")
+    }
+    expected = {
+        "halo_bpe_add_added_patterns",
+        "halo_bpe_char_sp_split_info",
+        "halo_bpe_clone_state",
+        "halo_bpe_create_from_json",
+        "halo_bpe_destroy",
+        "halo_bpe_encode_arrow_batch",
+        "halo_bpe_encode_batch",
+        "halo_bpe_free",
+        "halo_bpe_scan_debug",
+        "halo_pack_bfd",
+    }
+    assert exported == expected
+    ldd = subprocess.run(["ldd", str(so_path)], check=True, capture_output=True, text=True)
+    assert "libstdc++" not in ldd.stdout
+
+
+def test_resolve_compiler_version_missing_gxx_raises_loudly(monkeypatch):
+    """Missing g++ raises NativeBuildError via g++ --version."""
+    monkeypatch.setattr(bpe_encoder, "_compiler_version", None)
+    orig_run = subprocess.run
+
+    def _missing_gxx(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "g++":
+            raise FileNotFoundError("No such file or directory: 'g++'")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _missing_gxx)
+    with pytest.raises(bpe_encoder.NativeBuildError, match=r"g\+\+"):
+        bpe_encoder._resolve_compiler_version()
+
+
+def test_resolve_build_target_changes_digest_on_link_cmd_and_script_template(tmp_path, monkeypatch):
+    """Changing the resolved link command or build script template invalidates the cached .so digest."""
+    monkeypatch.setattr(bpe_encoder, "_link_cmd", ("gcc", "-shared"))
+    _, _, d1, _ = bpe_encoder._resolve_build_target(tmp_path)
+    monkeypatch.setattr(bpe_encoder, "_link_cmd", ("gcc", "-shared", "-fuse-ld=gold"))
+    _, _, d2, _ = bpe_encoder._resolve_build_target(tmp_path)
+    assert d1 != d2
+    monkeypatch.setattr(bpe_encoder, "_BUILD_SCRIPT_TEMPLATE", bpe_encoder._BUILD_SCRIPT_TEMPLATE + "# v2\n")
+    _, _, d3, _ = bpe_encoder._resolve_build_target(tmp_path)
+    assert d3 != d2
+
+
+def test_pending_build_spawn_oserror_raises_and_cleans_up(tmp_path, monkeypatch):
+    """An OSError while spawning /bin/sh in _PendingBuild.start raises NativeBuildError and cleans up stage_dir."""
+    orig_popen = subprocess.Popen
+
+    def _flaky_popen(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "/bin/sh":
+            raise OSError("simulated EAGAIN")
+        return orig_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", _flaky_popen)
+    with pytest.raises(NativeBuildError, match="simulated EAGAIN"):
+        build_shared_library(cache_dir=tmp_path)
+
+    assert not list(tmp_path.glob(".bpe_build_*"))
+    assert not list(tmp_path.glob("*.so"))
+
+
+def test_pending_build_broken_tu_surfaces_stderr_and_leaves_no_orphans(tmp_path):
+    """A deliberately broken TU raises NativeBuildError containing g++ stderr and leaves zero process-group orphans."""
+    src_copy = tmp_path / "src"
+    src_copy.mkdir()
+    orig_src_dir = Path(bpe_encoder.__file__).resolve().parent
+    all_files = sorted({*bpe_encoder._HEADERS, *(s for s, _ in bpe_encoder._TRANSLATION_UNITS)})
+    for fname in all_files:
+        shutil.copy2(orig_src_dir / fname, src_copy / fname)
+    broken_tu = src_copy / "bpe_batch.cpp"
+    broken_tu.write_text('#error "halo_deliberate_broken_tu_stderr"\n', encoding="utf-8")
+
+    cache_dir = tmp_path / "cache"
+    target_so = cache_dir / "bpe_encoder_broken.so"
+    pending = bpe_encoder._PendingBuild(src_copy, cache_dir, target_so, "broken_tu_test")
+    pending.start()
+    assert pending.proc is not None
+    pgid = pending.proc.pid
+    stage_dir = pending.stage_dir
+    assert stage_dir is not None
+    try:
+        with pytest.raises(NativeBuildError, match="halo_deliberate_broken_tu_stderr"):
+            pending.finish()
+        assert pending.out_so is not None and not pending.out_so.exists()
+        with pytest.raises(ProcessLookupError):
+            os.killpg(pgid, 0)
+    finally:
+        pending.abort()
+
+    assert not stage_dir.exists()
+    assert not list(cache_dir.glob("*.so"))
+    with pytest.raises(ProcessLookupError):
+        os.killpg(pgid, 0)
+
+
+def test_pending_build_link_failure_surfaces_stderr_and_leaves_no_orphans(tmp_path, monkeypatch):
+    """A failing link command raises NativeBuildError containing linker stderr and leaves zero orphans."""
+    monkeypatch.setattr(bpe_encoder, "_link_cmd", ("gcc", "-shared", "-Wl,--halo-bad-link-flag"))
+    started_pgids: list[int] = []
+    orig_start = bpe_encoder._PendingBuild.start
+
+    def _spy_start(self):
+        orig_start(self)
+        assert self.proc is not None
+        started_pgids.append(self.proc.pid)
+
+    monkeypatch.setattr(bpe_encoder._PendingBuild, "start", _spy_start)
+    with pytest.raises(NativeBuildError, match="halo-bad-link-flag"):
+        build_shared_library(cache_dir=tmp_path)
+
+    assert len(started_pgids) == 1
+    with pytest.raises(ProcessLookupError):
+        os.killpg(started_pgids[0], 0)
+    assert not list(tmp_path.glob(".bpe_build_*"))
+    assert not list(tmp_path.glob("*.so"))
+
+
+@pytest.mark.parametrize("ignore_sigterm", [False, True])
+def test_pending_build_abort_kills_process_group_orphans(tmp_path, monkeypatch, ignore_sigterm):
+    """abort() kills the runner and every background child in its process group, escalating to SIGKILL on timeout."""
+    if ignore_sigterm:
+        monkeypatch.setattr(bpe_encoder, "_ABORT_WAIT_TIMEOUT_S", 0.1)
+
+    target_dir, target_so, digest, src_dir = bpe_encoder._resolve_build_target(tmp_path)
+    pending = bpe_encoder._PendingBuild(src_dir, target_dir, target_so, digest)
+    pids_file = tmp_path / "child_pids.txt"
+
+    def _fake_write_script(self, stage_dir, out_so):
+        trap_line = "trap '' TERM\n" if ignore_sigterm else ""
+        child_cmd = "/bin/sh -c " + shlex.quote("trap '' TERM; sleep 60") if ignore_sigterm else "sleep 60"
+        script = (
+            f"{trap_line}"
+            f"{child_cmd} & p0=$!\n"
+            f"{child_cmd} & p1=$!\n"
+            f'printf "%s %s\n" "$p0" "$p1" > {shlex.quote(str(pids_file))}\n'
+            'wait "$p0"\n'
+            'wait "$p1"\n'
+        )
+        script_path = stage_dir / "build.sh"
+        script_path.write_text(script, encoding="utf-8")
+        return script_path
+
+    monkeypatch.setattr(bpe_encoder._PendingBuild, "_write_build_script", _fake_write_script)
+    pending.start()
+    assert pending.proc is not None
+    pgid = pending.proc.pid
+    stage_dir = pending.stage_dir
+    assert stage_dir is not None
+
+    child_pids: list[int] = []
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if pids_file.is_file():
+                parts = pids_file.read_text(encoding="utf-8").split()
+                if len(parts) == 2:
+                    child_pids = [int(p) for p in parts]
+                    break
+            time.sleep(0.01)
+        assert len(child_pids) == 2
+        for cpid in child_pids:
+            os.kill(cpid, 0)
+
+        pending.abort()
+
+        assert pending.proc.poll() is not None
+        for cpid in child_pids:
+            with pytest.raises(ProcessLookupError):
+                os.kill(cpid, 0)
+        with pytest.raises(ProcessLookupError):
+            os.killpg(pgid, 0)
+        assert not stage_dir.exists()
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pgid, signal.SIGKILL)
+        for cpid in child_pids:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(cpid, signal.SIGKILL)
 
 
 if __name__ == "__main__":

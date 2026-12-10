@@ -277,8 +277,8 @@ For unmodified fast tokenizers on the allowlisted BPE pipelines — byte-level (
 tekken regex split with `ByteLevel`, plain BPE with optional `ignore_merges`) and char-BPE (`Replace(" " -> "▁")`
 normalizer, `Split(" ", MergedWithPrevious)` pre-tokenizer, BPE with `byte_fallback` over `<0x00>`–`<0xFF>` and
 `normalized: false` added tokens, such as Gemma 4; `halo/data/bpe/encoder.py`) — the batched
-text path uses a native C++ encoder whose sources compile in parallel per translation unit (`g++ -c` then `g++ -shared`,
-keyed by every source/header file, per-unit flags, and compiler version) and parse `backend.to_str()` UTF-8 bytes
+text path uses a native C++ encoder whose sources compile in parallel per translation unit (`g++ -c` then a C-runtime `-shared` link,
+keyed by every source/header file, per-unit flags, build script template, link command, and compiler version) and parse `backend.to_str()` UTF-8 bytes
 directly in C++ to validate the pipeline, construct the BPE tables, and extract parity-probe tokens (adding Python
 `unicodedata.normalize("NFC", ...)` variants for any non-ASCII normalized added tokens under an `NFC` normalizer). On a
 non-VLM `--mode text` bake with the `hf` backend, `warm_native_bpe_build` starts the parallel build in a per-attempt

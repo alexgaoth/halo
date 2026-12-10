@@ -1,6 +1,6 @@
 #include "unicode_tables.h"
 #define HALO_BPE_UNICODE_TABLES_INCLUDED
-#include "bpe_internal.h"
+#include "bpe_json_internal.h"
 
 namespace halo_bpe {
 
@@ -45,220 +45,6 @@ uint8_t classify_astral(uint32_t cp) {
     return CP_OTHER;
 }
 
-bool BpeTables::init(
-    uint32_t mode,
-    uint8_t nfc_flag,
-    uint8_t ignore_merges_flag,
-    const int32_t* byte_ids,
-    uint32_t num_merges,
-    const int32_t* merge_left,
-    const int32_t* merge_right,
-    const int32_t* merge_out,
-    uint32_t num_vocab,
-    const uint8_t* vocab_data,
-    const uint32_t* vocab_offsets,
-    const int32_t* vocab_ids,
-    uint32_t num_added,
-    const uint8_t* added_data,
-    const uint32_t* added_offsets,
-    const int32_t* bmp_ids,
-    uint32_t num_astral,
-    const uint32_t* astral_cps,
-    const int32_t* astral_ids,
-    uint8_t char_sp_split_flag,
-    uint32_t num_unsafe_left,
-    const uint32_t* unsafe_left_cps
-) {
-    if (mode > SCANNER_CHAR_SP) return false;
-    if (num_merges > (1u << 28) || num_vocab > (1u << 28)) return false;
-    scanner_mode = mode;
-    has_nfc = nfc_flag != 0u;
-    ignore_merges = ignore_merges_flag != 0u;
-    std::memcpy(byte_token_ids, byte_ids, sizeof(byte_token_ids));
-
-    uint32_t bits = 4;
-    while ((1u << bits) < num_merges * 3u + 8u) ++bits;
-    uint32_t cap = 1u << bits;
-    merge_mask = cap - 1u;
-    merge_shift = 64u - bits;
-    merge_table = static_cast<MergeSlot*>(std::malloc(cap * sizeof(MergeSlot)));
-    if (!merge_table) return false;
-    for (uint32_t i = 0; i < cap; ++i) {
-        merge_table[i] = MergeSlot{kEmptyMergeKey, UINT32_MAX, -1};
-    }
-    for (uint32_t r = 0; r < num_merges; ++r) {
-        uint64_t key = ((uint64_t)(uint32_t)merge_left[r] << 32) | (uint32_t)merge_right[r];
-        uint32_t idx = (uint32_t)hash_pair(key, merge_shift);
-        while (true) {
-            if (merge_table[idx].key == kEmptyMergeKey) {
-                merge_table[idx] = MergeSlot{key, r, merge_out[r]};
-                break;
-            }
-            if (merge_table[idx].key == key) break;
-            idx = (idx + 1u) & merge_mask;
-        }
-    }
-
-    if (ignore_merges && num_vocab > 0u) {
-        if (!vocab_offsets || !vocab_ids) return false;
-        uint32_t total_bytes = vocab_offsets[num_vocab];
-        if (total_bytes > 0u && !vocab_data) return false;
-        if (total_bytes > 0u && !vocab_keys.append(vocab_data, total_bytes)) return false;
-
-        uint32_t bits = 4;
-        while ((1u << bits) < num_vocab * 2u + 8u) ++bits;
-        uint32_t cap = 1u << bits;
-        vocab_mask = cap - 1u;
-        vocab_table = static_cast<VocabSlot*>(std::calloc(cap, sizeof(VocabSlot)));
-        if (!vocab_table) return false;
-
-        for (uint32_t i = 0; i < num_vocab; ++i) {
-            uint32_t off = vocab_offsets[i];
-            uint32_t end_off = vocab_offsets[i + 1u];
-            if (end_off < off || end_off > total_bytes) return false;
-            uint32_t klen = end_off - off;
-            if (klen == 0u) continue;
-            const uint8_t* ptr = vocab_keys.data + off;
-            uint64_t h = hash_bytes(ptr, klen);
-            uint32_t idx = (uint32_t)(h & vocab_mask);
-            uint32_t tag = (uint32_t)(h >> 32);
-            if (tag == 0u) tag = 1u;
-            while (true) {
-                VocabSlot& slot = vocab_table[idx];
-                if (slot.hash_tag == 0u) {
-                    slot = VocabSlot{tag, off, klen, vocab_ids[i]};
-                    break;
-                }
-                if (slot.hash_tag == tag && slot.key_len == klen &&
-                    std::memcmp(vocab_keys.data + slot.key_off, ptr, klen) == 0) {
-                    break;
-                }
-                idx = (idx + 1u) & vocab_mask;
-            }
-        }
-    }
-    if (mode == SCANNER_CHAR_SP) {
-        if (!bmp_ids || has_nfc || ignore_merges) return false;
-        bmp_token_ids = static_cast<int32_t*>(std::malloc(65536u * sizeof(int32_t)));
-        if (!bmp_token_ids) return false;
-        std::memcpy(bmp_token_ids, bmp_ids, 65536u * sizeof(int32_t));
-        if (num_astral > 0u) {
-            if (num_astral > (1u << 24) || !astral_cps || !astral_ids) return false;
-            uint32_t abits = 4;
-            while ((1u << abits) < num_astral * 2u + 8u) ++abits;
-            uint32_t acap = 1u << abits;
-            astral_mask = acap - 1u;
-            astral_table = static_cast<AstralSlot*>(std::calloc(acap, sizeof(AstralSlot)));
-            if (!astral_table) return false;
-            for (uint32_t i = 0; i < num_astral; ++i) {
-                uint32_t cp = astral_cps[i];
-                if (cp < 0x10000u) return false;
-                uint32_t idx = hash_cp(cp) & astral_mask;
-                while (true) {
-                    AstralSlot& slot = astral_table[idx];
-                    if (slot.cp == 0u) {
-                        slot = AstralSlot{cp, astral_ids[i]};
-                        break;
-                    }
-                    if (slot.cp == cp) break;
-                    idx = (idx + 1u) & astral_mask;
-                }
-            }
-        }
-        if (char_sp_split_flag != 0u) {
-            if (num_unsafe_left > kMaxCharSpUnsafeLeft || (num_unsafe_left > 0u && !unsafe_left_cps)) {
-                return false;
-            }
-            char_sp_unsafe_bmp = static_cast<uint64_t*>(std::calloc(1024u, sizeof(uint64_t)));
-            if (!char_sp_unsafe_bmp) return false;
-            for (uint32_t i = 0; i < num_unsafe_left; ++i) {
-                uint32_t cp = unsafe_left_cps[i];
-                if (cp < 65536u) {
-                    char_sp_unsafe_bmp[cp >> 6] |= (1ULL << (cp & 63u));
-                } else {
-                    char_sp_unsafe_astral[char_sp_unsafe_astral_len++] = cp;
-                }
-            }
-            char_sp_split_enabled = true;
-        }
-    }
-    if (!build_added_trie(num_added, added_data, added_offsets)) return false;
-    return true;
-}
-
-bool BpeTables::build_added_trie(
-    uint32_t num_added, const uint8_t* added_data, const uint32_t* added_offsets
-) {
-    for (int i = 0; i < 256; ++i) root_next[i] = -1;
-    has_added = false;
-    distinct_first_bytes = 0;
-    trie_nodes.clear();
-    trie_edges.clear();
-    if (num_added == 0) return true;
-
-    struct RawEdge {
-        uint8_t ch;
-        uint32_t next_node;
-        uint32_t sibling;
-    };
-    Buf<uint32_t> head_edge;
-    Buf<uint8_t> is_term;
-    Buf<RawEdge> raw_edges;
-    if (!head_edge.push_back(UINT32_MAX) || !is_term.push_back(0u)) return false;
-
-    for (uint32_t i = 0; i < num_added; ++i) {
-        uint32_t start = added_offsets[i];
-        uint32_t end = added_offsets[i + 1u];
-        if (start >= end) continue;
-        has_added = true;
-        uint32_t cur = 0;
-        for (uint32_t p = start; p < end; ++p) {
-            uint8_t ch = added_data[p];
-            uint32_t nxt = UINT32_MAX;
-            for (uint32_t e = head_edge.data[cur]; e != UINT32_MAX; e = raw_edges.data[e].sibling) {
-                if (raw_edges.data[e].ch == ch) {
-                    nxt = raw_edges.data[e].next_node;
-                    break;
-                }
-            }
-            if (nxt == UINT32_MAX) {
-                nxt = (uint32_t)head_edge.len;
-                uint32_t eidx = (uint32_t)raw_edges.len;
-                if (!raw_edges.push_back(RawEdge{ch, nxt, head_edge.data[cur]})) return false;
-                head_edge.data[cur] = eidx;
-                if (!head_edge.push_back(UINT32_MAX) || !is_term.push_back(0u)) return false;
-            }
-            cur = nxt;
-        }
-        is_term.data[cur] = 1u;
-    }
-    if (!has_added) return true;
-
-    if (!trie_nodes.resize(head_edge.len)) return false;
-    for (size_t i = 0; i < head_edge.len; ++i) {
-        uint32_t start_e = (uint32_t)trie_edges.len;
-        uint32_t cnt = 0;
-        for (uint32_t e = head_edge.data[i]; e != UINT32_MAX; e = raw_edges.data[e].sibling) {
-            if (!trie_edges.push_back(TrieEdge{raw_edges.data[e].ch, raw_edges.data[e].next_node})) {
-                return false;
-            }
-            ++cnt;
-        }
-        trie_nodes.data[i] = TrieNode{start_e, cnt, is_term.data[i]};
-    }
-
-    const TrieNode& root = trie_nodes.data[0];
-    for (uint32_t i = 0; i < root.edge_count; ++i) {
-        const TrieEdge& e = trie_edges.data[root.edge_start + i];
-        root_next[e.ch] = (int32_t)e.next_node;
-        if (distinct_first_bytes < kMaxMemchrFirstBytes) {
-            first_bytes[distinct_first_bytes] = e.ch;
-        }
-        ++distinct_first_bytes;
-    }
-    return true;
-}
-
 namespace {
 
 bool collect_added_patterns(const BpeTables& t, Buf<uint8_t>& out_data, Buf<uint32_t>& out_offsets) {
@@ -294,24 +80,6 @@ bool collect_added_patterns(const BpeTables& t, Buf<uint8_t>& out_data, Buf<uint
 
 }  // namespace
 
-struct PackFrag {
-    int64_t start;
-    int32_t len;
-};
-
-struct PackScratch {
-    Buf<PackFrag> frags;
-    Buf<uint32_t> counts;
-    Buf<uint32_t> sorted_idx;
-    Buf<int32_t> tree;
-    Buf<uint32_t> space_head;
-    Buf<uint32_t> space_tail;
-    Buf<uint32_t> bin_next_in_space;
-    Buf<uint32_t> bin_item_head;
-    Buf<uint32_t> bin_item_tail;
-    Buf<uint32_t> item_next;
-};
-
 BpeTables::~BpeTables() {
     std::free(bmp_token_ids);
     std::free(astral_table);
@@ -333,10 +101,7 @@ static inline void release_tables(BpeTables* t) {
 
 BpeEncoder::~BpeEncoder() {
     std::free(cache_slots);
-    if (pack_scratch) {
-        pack_scratch->~PackScratch();
-        std::free(pack_scratch);
-    }
+    if (pack_scratch) destroy_pack_scratch(pack_scratch);
     if (tables) release_tables(tables);
 }
 
@@ -418,207 +183,6 @@ BpeEncoder* create_encoder_from_tables(
     return enc;
 }
 
-namespace {
-
-inline void seg_add(int32_t* tree, uint32_t tree_size, int32_t val) {
-    uint32_t i = tree_size + (uint32_t)(val - 1);
-    tree[i] = val;
-    while (i > 1u) {
-        i >>= 1;
-        int32_t l = tree[i << 1];
-        int32_t r = tree[(i << 1) | 1u];
-        tree[i] = (l >= r) ? l : r;
-    }
-}
-
-inline void seg_remove(int32_t* tree, uint32_t tree_size, int32_t val) {
-    uint32_t i = tree_size + (uint32_t)(val - 1);
-    tree[i] = 0;
-    while (i > 1u) {
-        i >>= 1;
-        int32_t l = tree[i << 1];
-        int32_t r = tree[(i << 1) | 1u];
-        tree[i] = (l >= r) ? l : r;
-    }
-}
-
-inline int32_t seg_search(const int32_t* tree, uint32_t tree_size, int32_t val) {
-    uint32_t i = 1u;
-    while (i < tree_size) {
-        i = (tree[i << 1] >= val) ? (i << 1) : ((i << 1) | 1u);
-    }
-    return tree[i];
-}
-
-int pack_bfd_impl(
-    PackScratch& s,
-    const int32_t* in_ids,
-    const void* in_offsets,
-    uint8_t offset_width,
-    uint32_t num_rows,
-    int32_t seq_length,
-    bool split_overflow,
-    int32_t* out_ids,
-    uint64_t out_ids_cap,
-    int64_t* out_input_offsets,
-    uint64_t out_bins_cap,
-    int32_t* out_seq_lengths,
-    uint64_t out_items_cap,
-    int32_t* out_seq_offsets,
-    uint32_t* out_num_bins,
-    uint64_t* out_total_tokens,
-    uint32_t* out_total_items
-) {
-    if (seq_length <= 0 || seq_length > (1 << 28)) return -1;
-    if (offset_width != 4u && offset_width != 8u) return -1;
-    if (!out_num_bins || !out_total_tokens || !out_total_items) return -1;
-    if (num_rows > 0u && !in_offsets) return -1;
-
-    s.frags.clear();
-    const int32_t* off32 = (offset_width == 4u) ? static_cast<const int32_t*>(in_offsets) : nullptr;
-    const int64_t* off64 = (offset_width == 8u) ? static_cast<const int64_t*>(in_offsets) : nullptr;
-    uint64_t total_tokens = 0;
-
-    for (uint32_t r = 0; r < num_rows; ++r) {
-        int64_t start = off32 ? (int64_t)off32[r] : off64[r];
-        int64_t end = off32 ? (int64_t)off32[r + 1u] : off64[r + 1u];
-        if (start < 0 || end < start || (end > start && !in_ids)) return -1;
-        int64_t len = end - start;
-        if (len == 0) continue;
-        if (!split_overflow) {
-            int32_t flen = (len > seq_length) ? seq_length : (int32_t)len;
-            if (!s.frags.push_back(PackFrag{start, flen})) return -1;
-            total_tokens += (uint64_t)flen;
-        } else {
-            int64_t pos = start;
-            while (pos < end) {
-                int64_t rem = end - pos;
-                int32_t flen = (rem > seq_length) ? seq_length : (int32_t)rem;
-                if (!s.frags.push_back(PackFrag{pos, flen})) return -1;
-                total_tokens += (uint64_t)flen;
-                pos += flen;
-            }
-        }
-    }
-
-    if (s.frags.len == 0u) {
-        if (out_input_offsets) out_input_offsets[0] = 0;
-        if (out_seq_offsets) out_seq_offsets[0] = 0;
-        *out_num_bins = 0u;
-        *out_total_tokens = 0u;
-        *out_total_items = 0u;
-        return 0;
-    }
-    if (s.frags.len > (size_t)INT32_MAX) return -1;
-    uint32_t num_frags = (uint32_t)s.frags.len;
-    if (total_tokens > out_ids_cap || (uint64_t)num_frags > out_items_cap) return -1;
-    if (!out_ids || !out_input_offsets || !out_seq_lengths || !out_seq_offsets) return -1;
-
-    // Stable descending counting sort by length: ties stay in ascending fragment order.
-    size_t count_len = (size_t)seq_length + 1u;
-    if (!s.counts.resize(count_len) || !s.sorted_idx.resize(num_frags)) return -1;
-    uint32_t* counts = s.counts.data;
-    std::memset(counts, 0, count_len * sizeof(uint32_t));
-    const PackFrag* frags = s.frags.data;
-    for (uint32_t i = 0; i < num_frags; ++i) ++counts[frags[i].len];
-    uint32_t acc = 0;
-    for (int32_t L = seq_length; L >= 1; --L) {
-        uint32_t c = counts[L];
-        counts[L] = acc;
-        acc += c;
-    }
-    uint32_t* sorted_idx = s.sorted_idx.data;
-    for (uint32_t i = 0; i < num_frags; ++i) sorted_idx[counts[frags[i].len]++] = i;
-
-    uint32_t tree_size = 1u;
-    while (tree_size < (uint32_t)seq_length) tree_size <<= 1;
-    if (!s.tree.resize((size_t)tree_size * 2u) ||
-        !s.space_head.resize((size_t)seq_length) ||
-        !s.space_tail.resize((size_t)seq_length) ||
-        !s.bin_next_in_space.resize(num_frags) ||
-        !s.bin_item_head.resize(num_frags) ||
-        !s.bin_item_tail.resize(num_frags) ||
-        !s.item_next.resize(num_frags)) {
-        return -1;
-    }
-    int32_t* tree = s.tree.data;
-    std::memset(tree, 0, (size_t)tree_size * 2u * sizeof(int32_t));
-    uint32_t* space_head = s.space_head.data;
-    uint32_t* space_tail = s.space_tail.data;
-    std::memset(space_head, 0xFF, (size_t)seq_length * sizeof(uint32_t));
-    std::memset(space_tail, 0xFF, (size_t)seq_length * sizeof(uint32_t));
-    uint32_t* bin_next = s.bin_next_in_space.data;
-    uint32_t* item_head = s.bin_item_head.data;
-    uint32_t* item_tail = s.bin_item_tail.data;
-    uint32_t* item_next = s.item_next.data;
-
-    seg_add(tree, tree_size, seq_length);
-    uint32_t num_bins = 0;
-
-    for (uint32_t k = 0; k < num_frags; ++k) {
-        uint32_t f = sorted_idx[k];
-        int32_t flen = frags[f].len;
-        int32_t space = seg_search(tree, tree_size, flen);
-        uint32_t b;
-        if (space < seq_length) {
-            b = space_head[space];
-            uint32_t nxt = bin_next[b];
-            space_head[space] = nxt;
-            if (nxt == UINT32_MAX) {
-                space_tail[space] = UINT32_MAX;
-                seg_remove(tree, tree_size, space);
-            }
-        } else {
-            b = num_bins++;
-            item_head[b] = UINT32_MAX;
-            item_tail[b] = UINT32_MAX;
-        }
-        item_next[f] = UINT32_MAX;
-        if (item_head[b] == UINT32_MAX) {
-            item_head[b] = f;
-        } else {
-            item_next[item_tail[b]] = f;
-        }
-        item_tail[b] = f;
-
-        int32_t rem = space - flen;
-        if (rem > 0) {
-            bin_next[b] = UINT32_MAX;
-            if (space_head[rem] == UINT32_MAX) {
-                space_head[rem] = b;
-                space_tail[rem] = b;
-                seg_add(tree, tree_size, rem);
-            } else {
-                bin_next[space_tail[rem]] = b;
-                space_tail[rem] = b;
-            }
-        }
-    }
-
-    if ((uint64_t)num_bins > out_bins_cap) return -1;
-    out_input_offsets[0] = 0;
-    out_seq_offsets[0] = 0;
-    int64_t tok_pos = 0;
-    int32_t item_pos = 0;
-    for (uint32_t b = 0; b < num_bins; ++b) {
-        for (uint32_t f = item_head[b]; f != UINT32_MAX; f = item_next[f]) {
-            const PackFrag& fr = frags[f];
-            std::memcpy(out_ids + tok_pos, in_ids + fr.start, (size_t)fr.len * sizeof(int32_t));
-            tok_pos += fr.len;
-            out_seq_lengths[item_pos++] = fr.len;
-        }
-        out_input_offsets[b + 1u] = tok_pos;
-        out_seq_offsets[b + 1u] = item_pos;
-    }
-
-    *out_num_bins = num_bins;
-    *out_total_tokens = (uint64_t)tok_pos;
-    *out_total_items = (uint32_t)item_pos;
-    return 0;
-}
-
-}  // namespace
-
 #pragma GCC visibility push(default)
 extern "C" {
 
@@ -682,46 +246,6 @@ int halo_bpe_add_added_patterns(
                : -1;
 }
 
-int halo_pack_bfd(
-    void* state_handle,
-    const int32_t* in_ids,
-    const void* in_offsets,
-    uint8_t offset_width,
-    uint32_t num_rows,
-    int32_t seq_length,
-    uint8_t split_overflow,
-    int32_t* out_ids,
-    uint64_t out_ids_cap,
-    int64_t* out_input_offsets,
-    uint64_t out_bins_cap,
-    int32_t* out_seq_lengths,
-    uint64_t out_items_cap,
-    int32_t* out_seq_offsets,
-    uint32_t* out_num_bins,
-    uint64_t* out_total_tokens,
-    uint32_t* out_total_items
-) {
-    if (split_overflow > 1u) return -1;
-    if (state_handle) {
-        BpeEncoder* enc = static_cast<BpeEncoder*>(state_handle);
-        if (!enc->pack_scratch) {
-            enc->pack_scratch = static_cast<PackScratch*>(std::calloc(1, sizeof(PackScratch)));
-            if (!enc->pack_scratch) return -1;
-        }
-        return pack_bfd_impl(
-            *enc->pack_scratch, in_ids, in_offsets, offset_width, num_rows, seq_length, split_overflow != 0u,
-            out_ids, out_ids_cap, out_input_offsets, out_bins_cap, out_seq_lengths, out_items_cap,
-            out_seq_offsets, out_num_bins, out_total_tokens, out_total_items
-        );
-    }
-    PackScratch scratch;
-    return pack_bfd_impl(
-        scratch, in_ids, in_offsets, offset_width, num_rows, seq_length, split_overflow != 0u,
-        out_ids, out_ids_cap, out_input_offsets, out_bins_cap, out_seq_lengths, out_items_cap,
-        out_seq_offsets, out_num_bins, out_total_tokens, out_total_items
-    );
-}
-
 int halo_bpe_scan_debug(
     uint32_t scanner_mode,
     uint8_t has_nfc,
@@ -782,5 +306,614 @@ int halo_bpe_char_sp_split_info(
 }  // extern "C"
 #pragma GCC visibility pop
 
-}  // namespace halo_bpe
 
+namespace {
+
+enum NormalizerKind : uint8_t {
+    NORM_NONE = 0u,
+    NORM_NFC = 1u,
+    NORM_REPLACE_SPACE_SP = 2u,
+};
+
+static bool parse_space_string_pattern(JsonParser& jp, Buf<uint8_t>& tmp, const char* err_msg) {
+    bool saw_str = false;
+    bool other_key = false;
+    auto on_pat = [&](const uint8_t* pk, uint32_t pklen) -> bool {
+        if (!str_eq(pk, pklen, "String")) {
+            other_key = true;
+            return jp.skip_value();
+        }
+        bool is_space = false;
+        if (!jp.read_str_eq(tmp, " ", err_msg, is_space)) return false;
+        if (!is_space) return jp.fail(err_msg);
+        saw_str = true;
+        return true;
+    };
+    if (!jp.parse_object(tmp, err_msg, on_pat)) return false;
+    if (!saw_str || other_key) return jp.fail(err_msg);
+    return true;
+}
+
+static bool parse_normalizer(JsonParser& jp, Buf<uint8_t>& tmp, NormalizerKind& norm_kind) {
+    if (jp.consume_null()) {
+        norm_kind = NORM_NONE;
+        return true;
+    }
+    uint8_t type_kind = 0u;  // 1 = NFC, 2 = Replace
+    bool pat_space_ok = false;
+    bool content_sp_ok = false;
+    bool saw_replace_field = false;
+    bool other_key = false;
+    auto on_field = [&](const uint8_t* key, uint32_t klen) -> bool {
+        if (str_eq(key, klen, "type")) {
+            size_t voff = 0;
+            uint32_t vlen = 0;
+            if (!jp.read_str_val(tmp, voff, vlen, "unsupported normalizer")) return false;
+            if (str_eq(tmp.data + voff, vlen, "NFC")) {
+                type_kind = 1u;
+            } else if (str_eq(tmp.data + voff, vlen, "Replace")) {
+                type_kind = 2u;
+            } else {
+                return jp.fail("unsupported normalizer");
+            }
+            return true;
+        }
+        if (str_eq(key, klen, "pattern")) {
+            saw_replace_field = true;
+            if (!parse_space_string_pattern(jp, tmp, "unsupported normalizer")) return false;
+            pat_space_ok = true;
+            return true;
+        }
+        if (str_eq(key, klen, "content")) {
+            saw_replace_field = true;
+            bool ok = false;
+            if (!jp.read_str_eq(tmp, "\xE2\x96\x81", "unsupported normalizer", ok)) return false;
+            if (!ok) return jp.fail("unsupported normalizer");
+            content_sp_ok = true;
+            return true;
+        }
+        other_key = true;
+        return jp.skip_value();
+    };
+    if (!jp.parse_object(tmp, "unsupported normalizer", on_field)) return false;
+    if (other_key) return jp.fail("unsupported normalizer");
+    if (type_kind == 1u && !saw_replace_field) {
+        norm_kind = NORM_NFC;
+        return true;
+    }
+    if (type_kind == 2u && pat_space_ok && content_sp_ok) {
+        norm_kind = NORM_REPLACE_SPACE_SP;
+        return true;
+    }
+    return jp.fail("unsupported normalizer");
+}
+
+static bool parse_split_pretok(JsonParser& jp, Buf<uint8_t>& tmp, uint32_t& scanner_mode) {
+    bool type_ok = false;
+    bool pattern_ok = false;
+    bool behavior_ok = false;
+    bool invert_ok = false;
+    uint32_t mode = 0u;
+    auto on_field = [&](const uint8_t* key, uint32_t klen) -> bool {
+        if (str_eq(key, klen, "type")) {
+            return jp.read_str_eq(tmp, "Split", "unsupported pre_tokenizer step 0", type_ok);
+        }
+        if (str_eq(key, klen, "behavior")) {
+            return jp.read_str_eq(tmp, "Isolated", "unsupported Split behavior", behavior_ok);
+        }
+        if (str_eq(key, klen, "invert")) {
+            if (!jp.expect_false("unsupported Split invert flag")) return false;
+            invert_ok = true;
+            return true;
+        }
+        if (str_eq(key, klen, "pattern")) {
+            bool saw_regex = false;
+            bool other_key = false;
+            auto on_pat = [&](const uint8_t* pk, uint32_t pklen) -> bool {
+                if (!str_eq(pk, pklen, "Regex")) {
+                    other_key = true;
+                    return jp.skip_value();
+                }
+                size_t pvoff = 0;
+                uint32_t pvlen = 0;
+                if (!jp.read_str_val(tmp, pvoff, pvlen, "unsupported Split pattern")) return false;
+                const uint8_t* pat = tmp.data + pvoff;
+                if (str_eq(pat, pvlen, kQwen2Pattern)) {
+                    mode = SCANNER_QWEN2;
+                } else if (str_eq(pat, pvlen, kO200kPattern)) {
+                    mode = SCANNER_O200K;
+                } else if (str_eq(pat, pvlen, kTekkenPattern)) {
+                    mode = SCANNER_TEKKEN;
+                } else {
+                    return jp.fail("unsupported Split regex");
+                }
+                saw_regex = true;
+                return true;
+            };
+            if (!jp.parse_object(tmp, "unsupported Split pattern", on_pat)) return false;
+            if (!saw_regex || other_key) return jp.fail("unsupported Split pattern");
+            pattern_ok = true;
+            return true;
+        }
+        return jp.skip_value();
+    };
+    if (!jp.parse_object(tmp, "unsupported pre_tokenizer step 0", on_field)) return false;
+    if (!type_ok) return jp.fail("unsupported pre_tokenizer step 0");
+    if (!pattern_ok) return jp.fail("unsupported Split pattern");
+    if (!behavior_ok) return jp.fail("unsupported Split behavior");
+    if (!invert_ok) return jp.fail("unsupported Split invert flag");
+    scanner_mode = mode;
+    return true;
+}
+
+static bool parse_bytelevel_pretok(JsonParser& jp, Buf<uint8_t>& tmp) {
+    bool type_ok = false;
+    bool prefix_ok = false;
+    bool regex_ok = false;
+    auto on_field = [&](const uint8_t* key, uint32_t klen) -> bool {
+        if (str_eq(key, klen, "type")) {
+            return jp.read_str_eq(tmp, "ByteLevel", "unsupported pre_tokenizer step 1", type_ok);
+        }
+        if (str_eq(key, klen, "add_prefix_space")) {
+            if (!jp.expect_false("ByteLevel add_prefix_space is not false")) return false;
+            prefix_ok = true;
+            return true;
+        }
+        if (str_eq(key, klen, "use_regex")) {
+            if (!jp.expect_false("ByteLevel use_regex is not false")) return false;
+            regex_ok = true;
+            return true;
+        }
+        return jp.skip_value();
+    };
+    if (!jp.parse_object(tmp, "unsupported pre_tokenizer step 1", on_field)) return false;
+    if (!type_ok) return jp.fail("unsupported pre_tokenizer step 1");
+    if (!prefix_ok) return jp.fail("ByteLevel add_prefix_space is not false");
+    if (!regex_ok) return jp.fail("ByteLevel use_regex is not false");
+    return true;
+}
+
+static bool parse_pre_tokenizer(JsonParser& jp, Buf<uint8_t>& tmp, uint32_t& scanner_mode) {
+    uint8_t type_kind = 0u;  // 1 = Sequence, 2 = Split
+    bool steps_ok = false;
+    uint32_t seq_mode = 0u;
+    bool split_pat_ok = false;
+    bool split_beh_ok = false;
+    bool split_inv_ok = false;
+    bool saw_split_field = false;
+    bool other_key = false;
+    auto on_field = [&](const uint8_t* key, uint32_t klen) -> bool {
+        if (str_eq(key, klen, "type")) {
+            size_t voff = 0;
+            uint32_t vlen = 0;
+            if (!jp.read_str_val(tmp, voff, vlen, "pre_tokenizer is not a supported Sequence or Split")) {
+                return false;
+            }
+            if (str_eq(tmp.data + voff, vlen, "Sequence")) {
+                type_kind = 1u;
+            } else if (str_eq(tmp.data + voff, vlen, "Split")) {
+                type_kind = 2u;
+            } else {
+                return jp.fail("pre_tokenizer is not a supported Sequence or Split");
+            }
+            return true;
+        }
+        if (str_eq(key, klen, "pretokenizers")) {
+            if (!jp.consume('[') || jp.consume(']')) return jp.fail("pre_tokenizer is not a 2-step Sequence");
+            if (!parse_split_pretok(jp, tmp, seq_mode)) return false;
+            if (!jp.consume(',')) return jp.fail("pre_tokenizer is not a 2-step Sequence");
+            if (!parse_bytelevel_pretok(jp, tmp)) return false;
+            if (!jp.consume(']')) return jp.fail("pre_tokenizer is not a 2-step Sequence");
+            steps_ok = true;
+            return true;
+        }
+        if (str_eq(key, klen, "pattern")) {
+            saw_split_field = true;
+            if (!parse_space_string_pattern(jp, tmp, "unsupported Split pattern")) return false;
+            split_pat_ok = true;
+            return true;
+        }
+        if (str_eq(key, klen, "behavior")) {
+            saw_split_field = true;
+            bool ok = false;
+            if (!jp.read_str_eq(tmp, "MergedWithPrevious", "unsupported Split behavior", ok)) return false;
+            if (!ok) return jp.fail("unsupported Split behavior");
+            split_beh_ok = true;
+            return true;
+        }
+        if (str_eq(key, klen, "invert")) {
+            saw_split_field = true;
+            if (!jp.expect_false("unsupported Split invert flag")) return false;
+            split_inv_ok = true;
+            return true;
+        }
+        other_key = true;
+        return jp.skip_value();
+    };
+    if (!jp.parse_object(tmp, "pre_tokenizer is not a supported Sequence or Split", on_field)) return false;
+    if (type_kind == 1u && steps_ok && !saw_split_field) {
+        scanner_mode = seq_mode;
+        return true;
+    }
+    if (type_kind == 2u && !steps_ok && !other_key && split_pat_ok && split_beh_ok && split_inv_ok) {
+        scanner_mode = SCANNER_CHAR_SP;
+        return true;
+    }
+    return jp.fail("pre_tokenizer is not a supported Sequence or Split");
+}
+
+static bool parse_added_tokens(
+    JsonParser& jp,
+    Buf<uint8_t>& tmp,
+    Buf<uint8_t>& cat,
+    Buf<uint8_t>& added_raw,
+    Buf<uint32_t>& added_offsets,
+    Buf<uint8_t>& added_norm
+) {
+    added_raw.clear();
+    added_offsets.clear();
+    added_norm.clear();
+    if (!added_offsets.push_back(0u)) return jp.fail("allocation failed");
+    if (jp.consume_null()) return true;
+    return jp.parse_array("added_tokens is not a list", [&]() -> bool {
+        bool saw_content = false;
+        uint8_t norm = 2u;
+        cat.clear();
+        auto on_field = [&](const uint8_t* key, uint32_t klen) -> bool {
+            if (str_eq(key, klen, "content")) {
+                cat.clear();
+                size_t voff = 0;
+                uint32_t vlen = 0;
+                if (!jp.read_str_val(cat, voff, vlen, "malformed added_tokens entry")) return false;
+                saw_content = vlen > 0u;
+                return true;
+            }
+            if (str_eq(key, klen, "normalized")) {
+                bool b = false;
+                if (jp.read_bool(b)) {
+                    norm = b ? 1u : 0u;
+                } else if (jp.consume_null()) {
+                    norm = 2u;
+                } else {
+                    return jp.fail("malformed added_tokens entry");
+                }
+                return true;
+            }
+            return jp.skip_value();
+        };
+        if (!jp.parse_object(tmp, "malformed added_tokens entry", on_field)) return false;
+        if (!saw_content) return jp.fail("malformed added_tokens entry");
+        if (added_raw.len + cat.len > 0xFFFFFFFFull) return jp.fail("added_tokens payload exceeds uint32");
+        if (!added_raw.append(cat.data, cat.len) ||
+            !added_offsets.push_back((uint32_t)added_raw.len) || !added_norm.push_back(norm)) {
+            return jp.fail("allocation failed");
+        }
+        return true;
+    });
+}
+
+static bool parse_empty_or_null_str(JsonParser& jp, Buf<uint8_t>& tmp, const char* err_msg) {
+    if (jp.consume_null()) return true;
+    size_t voff = 0;
+    uint32_t vlen = 0;
+    if (!jp.read_string(tmp, voff, vlen)) return jp.has_err ? false : jp.fail(err_msg);
+    if (vlen != 0u) return jp.fail(err_msg);
+    return true;
+}
+
+static bool parse_model(
+    JsonParser& jp,
+    Buf<uint8_t>& tmp,
+    Buf<uint8_t>& cat,
+    VocabStrMap& vmap,
+    Buf<int32_t>& merge_left,
+    Buf<int32_t>& merge_right,
+    Buf<int32_t>& merge_out,
+    CharSpSplitInfo& split_info,
+    bool& ignore_merges,
+    bool& byte_fallback,
+    bool& has_unk_token
+) {
+    bool type_ok = false;
+    bool saw_vocab = false;
+    bool saw_merges = false;
+    bool merges_parsed = false;
+    ignore_merges = false;
+    byte_fallback = false;
+    has_unk_token = false;
+    const uint8_t* merges_start = nullptr;
+    const uint8_t* merges_end = nullptr;
+
+    auto on_field = [&](const uint8_t* key, uint32_t klen) -> bool {
+        if (str_eq(key, klen, "type")) {
+            return jp.read_str_eq(tmp, "BPE", "model is not BPE", type_ok);
+        }
+        if (str_eq(key, klen, "dropout")) {
+            return jp.consume_null() || jp.fail("non-null BPE dropout");
+        }
+        if (str_eq(key, klen, "byte_fallback")) {
+            bool b = false;
+            if (!jp.read_bool(b)) return jp.fail("invalid BPE byte_fallback flag");
+            byte_fallback = b;
+            return true;
+        }
+        if (str_eq(key, klen, "continuing_subword_prefix")) {
+            return parse_empty_or_null_str(jp, tmp, "non-empty continuing_subword_prefix");
+        }
+        if (str_eq(key, klen, "end_of_word_suffix")) {
+            return parse_empty_or_null_str(jp, tmp, "non-empty end_of_word_suffix");
+        }
+        if (str_eq(key, klen, "ignore_merges")) {
+            bool b = false;
+            if (!jp.read_bool(b)) return jp.fail("invalid BPE ignore_merges flag");
+            ignore_merges = b;
+            return true;
+        }
+        if (str_eq(key, klen, "unk_token")) {
+            if (jp.consume_null()) {
+                has_unk_token = false;
+                return true;
+            }
+            if (!jp.skip_string()) return false;
+            has_unk_token = true;
+            return true;
+        }
+        if (str_eq(key, klen, "vocab")) {
+            if (!parse_vocab(jp, vmap)) return false;
+            saw_vocab = true;
+            merges_parsed = false;
+            return true;
+        }
+        if (str_eq(key, klen, "merges")) {
+            jp.skip_ws();
+            merges_start = jp.p;
+            if (saw_vocab) {
+                if (!parse_merges_array(jp, vmap, tmp, cat, merge_left, merge_right, merge_out, split_info)) {
+                    return false;
+                }
+                merges_parsed = true;
+            } else {
+                if (jp.p >= jp.end || *jp.p != '[') return jp.fail("malformed BPE merges");
+                if (!jp.skip_value()) return false;
+                merges_parsed = false;
+            }
+            merges_end = jp.p;
+            saw_merges = true;
+            return true;
+        }
+        return jp.skip_value();
+    };
+    if (!jp.parse_object(tmp, "model is not BPE", on_field)) return false;
+
+    if (!type_ok) return jp.fail("model is not BPE");
+    if (!saw_vocab) return jp.fail("malformed BPE vocab");
+    if (!saw_merges) return jp.fail("malformed BPE merges");
+    if (!merges_parsed) {
+        JsonParser mp{merges_start, merges_end, jp.err_buf, jp.err_cap, jp.has_err};
+        bool ok = parse_merges_array(mp, vmap, tmp, cat, merge_left, merge_right, merge_out, split_info);
+        jp.has_err = mp.has_err;
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static inline bool has_non_ascii(const uint8_t* ptr, uint32_t len) {
+    for (uint32_t i = 0; i < len; ++i) {
+        if (ptr[i] >= 0x80u) return true;
+    }
+    return false;
+}
+
+template <typename T>
+static inline bool append_pod(Buf<uint8_t>& buf, const T& val) {
+    return buf.append(reinterpret_cast<const uint8_t*>(&val), sizeof(T));
+}
+
+static bool pack_meta_buf(
+    bool has_nfc,
+    const Buf<uint8_t>& added_raw,
+    const Buf<uint32_t>& added_offsets,
+    const Buf<uint8_t>& added_norm,
+    Buf<uint8_t>& out
+) {
+    uint32_t nfc_u32 = has_nfc ? 1u : 0u;
+    size_t n_added = added_norm.len;
+    uint32_t num_probes = (uint32_t)((n_added < kMaxSpecialProbes) ? n_added : kMaxSpecialProbes);
+    if (!append_pod(out, nfc_u32) || !append_pod(out, num_probes)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < num_probes; ++i) {
+        uint32_t off = added_offsets.data[i];
+        uint32_t len = added_offsets.data[i + 1u] - off;
+        if (!append_pod(out, len) || !out.append(added_raw.data + off, len)) return false;
+    }
+    size_t nfc_count_off = out.len;
+    uint32_t num_nfc_cands = 0u;
+    if (!append_pod(out, num_nfc_cands)) return false;
+    if (has_nfc) {
+        for (size_t i = 0; i < n_added; ++i) {
+            uint32_t off = added_offsets.data[i];
+            uint32_t len = added_offsets.data[i + 1u] - off;
+            if (added_norm.data[i] == 1u && has_non_ascii(added_raw.data + off, len)) {
+                ++num_nfc_cands;
+                if (!append_pod(out, len) || !out.append(added_raw.data + off, len)) return false;
+            }
+        }
+        std::memcpy(out.data + nfc_count_off, &num_nfc_cands, sizeof(num_nfc_cands));
+    }
+    return out.len <= UINT32_MAX;
+}
+
+static bool build_from_json(JsonParser& jp, BpeEncoder*& out_enc, Buf<uint8_t>& meta_buf) {
+    Buf<uint8_t> tmp, cat, added_raw, added_norm;
+    Buf<uint32_t> added_offsets;
+    if (!added_offsets.push_back(0u)) return jp.fail("allocation failed");
+    VocabStrMap vmap;
+    Buf<int32_t> merge_left, merge_right, merge_out;
+    CharSpSplitInfo split_info;
+    NormalizerKind norm_kind = NORM_NONE;
+    bool ignore_merges = false;
+    bool byte_fallback = false;
+    bool has_unk_token = false;
+    bool saw_pretok = false;
+    bool saw_model = false;
+    uint32_t scanner_mode = 0u;
+
+    auto on_root = [&](const uint8_t* key, uint32_t klen) -> bool {
+        if (str_eq(key, klen, "padding")) return jp.consume_null() || jp.fail("backend padding is enabled");
+        if (str_eq(key, klen, "truncation")) return jp.consume_null() || jp.fail("backend truncation is enabled");
+        if (str_eq(key, klen, "normalizer")) return parse_normalizer(jp, tmp, norm_kind);
+        if (str_eq(key, klen, "pre_tokenizer")) {
+            if (!parse_pre_tokenizer(jp, tmp, scanner_mode)) return false;
+            saw_pretok = true;
+            return true;
+        }
+        if (str_eq(key, klen, "model")) {
+            if (!parse_model(
+                    jp, tmp, cat, vmap, merge_left, merge_right, merge_out, split_info,
+                    ignore_merges, byte_fallback, has_unk_token
+                )) {
+                return false;
+            }
+            saw_model = true;
+            return true;
+        }
+        if (str_eq(key, klen, "added_tokens")) {
+            return parse_added_tokens(jp, tmp, cat, added_raw, added_offsets, added_norm);
+        }
+        return jp.skip_value();
+    };
+    if (!jp.parse_object(tmp, "malformed JSON: expected root object", on_root)) return false;
+
+    jp.skip_ws();
+    if (jp.p != jp.end) return jp.fail("malformed JSON: trailing data");
+    if (!saw_pretok) return jp.fail("pre_tokenizer is not a supported Sequence or Split");
+    if (!saw_model) return jp.fail("model is not BPE");
+    if (merge_left.len > UINT32_MAX || added_norm.len > UINT32_MAX) {
+        return jp.fail("table size exceeds uint32");
+    }
+
+    int32_t byte_ids[256];
+    for (int i = 0; i < 256; ++i) byte_ids[i] = -1;
+
+    if (scanner_mode == SCANNER_CHAR_SP) {
+        if (norm_kind != NORM_REPLACE_SPACE_SP) return jp.fail("unsupported normalizer");
+        if (!byte_fallback) return jp.fail("char-BPE requires byte_fallback");
+        if (ignore_merges) return jp.fail("char-BPE with ignore_merges is unsupported");
+        for (size_t i = 0; i < added_norm.len; ++i) {
+            if (added_norm.data[i] != 0u) {
+                return jp.fail("char-BPE with normalized added_tokens is unsupported");
+            }
+        }
+        Buf<int32_t> bmp_ids;
+        Buf<uint32_t> astral_cps;
+        Buf<int32_t> astral_ids;
+        if (!extract_char_vocab_tables(jp, vmap, byte_ids, bmp_ids, astral_cps, astral_ids)) return false;
+        for (int b = 0; b < 256; ++b) {
+            if (byte_ids[b] < 0) return jp.fail("vocab missing required <0xXX> byte fallback symbol");
+        }
+        if (bmp_ids.data[0x2581u] < 0) return jp.fail("vocab missing required U+2581 symbol");
+        // Normalizer maps every ASCII space to U+2581; bake it into the BMP lookup table.
+        bmp_ids.data[' '] = bmp_ids.data[0x2581u];
+        if (astral_cps.len > UINT32_MAX) return jp.fail("table size exceeds uint32");
+        if (!pack_meta_buf(false, added_raw, added_offsets, added_norm, meta_buf)) {
+            return jp.fail("allocation failed");
+        }
+        out_enc = create_encoder_from_tables(
+            SCANNER_CHAR_SP,
+            0u,
+            0u,
+            byte_ids,
+            (uint32_t)merge_left.len,
+            merge_left.len ? merge_left.data : nullptr,
+            merge_right.len ? merge_right.data : nullptr,
+            merge_out.len ? merge_out.data : nullptr,
+            0u,
+            nullptr,
+            nullptr,
+            nullptr,
+            (uint32_t)added_norm.len,
+            added_raw.len ? added_raw.data : nullptr,
+            added_offsets.data,
+            bmp_ids.data,
+            (uint32_t)astral_cps.len,
+            astral_cps.len ? astral_cps.data : nullptr,
+            astral_ids.len ? astral_ids.data : nullptr,
+            split_info.disabled ? 0u : 1u,
+            split_info.disabled ? 0u : split_info.len,
+            (!split_info.disabled && split_info.len) ? split_info.cps : nullptr
+        );
+        return out_enc != nullptr || jp.fail("native BPE encoder initialization failed");
+    }
+
+    if (norm_kind != NORM_NONE && norm_kind != NORM_NFC) return jp.fail("unsupported normalizer");
+    if (byte_fallback) return jp.fail("BPE byte_fallback is enabled");
+    if (has_unk_token) return jp.fail("non-null BPE unk_token");
+    bool has_nfc = (norm_kind == NORM_NFC);
+
+    Buf<uint8_t> vocab_raw;
+    Buf<uint32_t> vocab_offsets;
+    Buf<int32_t> vocab_ids;
+    if (!extract_byte_vocab_tables(jp, vmap, ignore_merges, byte_ids, vocab_raw, vocab_offsets, vocab_ids)) {
+        return false;
+    }
+    for (int b = 0; b < 256; ++b) {
+        if (byte_ids[b] < 0) return jp.fail("vocab missing required ByteLevel base symbol");
+    }
+
+    if (vocab_ids.len > UINT32_MAX) return jp.fail("table size exceeds uint32");
+    if (!pack_meta_buf(has_nfc, added_raw, added_offsets, added_norm, meta_buf)) {
+        return jp.fail("allocation failed");
+    }
+
+    out_enc = create_encoder_from_tables(
+        scanner_mode,
+        has_nfc ? 1u : 0u,
+        ignore_merges ? 1u : 0u,
+        byte_ids,
+        (uint32_t)merge_left.len,
+        merge_left.len ? merge_left.data : nullptr,
+        merge_right.len ? merge_right.data : nullptr,
+        merge_out.len ? merge_out.data : nullptr,
+        (uint32_t)vocab_ids.len,
+        vocab_raw.len ? vocab_raw.data : nullptr,
+        ignore_merges ? vocab_offsets.data : nullptr,
+        vocab_ids.len ? vocab_ids.data : nullptr,
+        (uint32_t)added_norm.len,
+        added_raw.len ? added_raw.data : nullptr,
+        added_offsets.data
+    );
+    return out_enc != nullptr || jp.fail("native BPE encoder initialization failed");
+}
+
+}  // namespace
+
+#pragma GCC visibility push(default)
+extern "C" void* halo_bpe_create_from_json(
+    const uint8_t* json_bytes,
+    uint64_t json_len,
+    uint8_t** out_meta_buf,
+    uint32_t* out_meta_len,
+    char* err_buf,
+    uint32_t err_cap
+) {
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (out_meta_buf) *out_meta_buf = nullptr;
+    if (out_meta_len) *out_meta_len = 0u;
+    JsonParser jp{json_bytes, json_bytes ? (json_bytes + json_len) : nullptr, err_buf, err_cap, false};
+    if (!json_bytes || json_len == 0u || !out_meta_buf || !out_meta_len) {
+        jp.fail("invalid arguments");
+        return nullptr;
+    }
+    BpeEncoder* enc = nullptr;
+    Buf<uint8_t> meta_buf;
+    if (!build_from_json(jp, enc, meta_buf)) return nullptr;
+    *out_meta_buf = meta_buf.data;
+    *out_meta_len = (uint32_t)meta_buf.len;
+    meta_buf.data = nullptr;
+    return enc;
+}
+#pragma GCC visibility pop
+
+
+}  // namespace halo_bpe

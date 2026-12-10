@@ -498,8 +498,10 @@ struct BpeEncoder {
     bool init_state(BpeTables* shared_tables);
     __attribute__((noinline)) void encode_piece(const uint8_t* ptr, uint32_t len, OutSink& out);
 
+    uint8_t encode_doc_qwen2(const uint8_t* data, uint32_t len, bool check_nfc, bool truncate, OutSink& sink);
     uint8_t encode_doc_o200k(const uint8_t* data, uint32_t len, bool check_nfc, bool truncate, OutSink& sink);
     uint8_t encode_doc_tekken(const uint8_t* data, uint32_t len, bool check_nfc, bool truncate, OutSink& sink);
+    uint8_t encode_doc_char_sp(const uint8_t* data, uint32_t len, bool truncate, OutSink& sink);
 };
 
 template <typename ScanNextFn>
@@ -601,6 +603,63 @@ BpeEncoder* create_encoder_from_tables(
 int scan_debug_qwen2(const uint8_t* data, uint32_t len, const uint32_t** out_offsets, uint32_t* out_num, uint8_t* out_fb, bool has_nfc);
 int scan_debug_o200k(const uint8_t* data, uint32_t len, const uint32_t** out_offsets, uint32_t* out_num, uint8_t* out_fb, bool has_nfc);
 int scan_debug_tekken(const uint8_t* data, uint32_t len, const uint32_t** out_offsets, uint32_t* out_num, uint8_t* out_fb, bool has_nfc);
+
+constexpr uint32_t kCacheMask = kCacheSize - 1u;
+constexpr uint32_t kCacheMaxEntries = 160000u;
+constexpr uint32_t kCacheMaxWordLen = 128u;
+constexpr uint32_t kSmallPieceLimit = 64u;
+
+static inline bool heap_less(const HeapItem& a, const HeapItem& b) {
+    return a.rank < b.rank || (a.rank == b.rank && a.pos < b.pos);
+}
+
+static inline bool lookup_vocab(const BpeTables* t, const uint8_t* ptr, uint32_t len, int32_t& out_id) {
+    uint64_t h = hash_bytes(ptr, len);
+    uint32_t idx = (uint32_t)(h & t->vocab_mask);
+    uint32_t tag = (uint32_t)(h >> 32);
+    if (tag == 0u) tag = 1u;
+    while (true) {
+        const VocabSlot& slot = t->vocab_table[idx];
+        if (slot.hash_tag == 0u) return false;
+        if (slot.hash_tag == tag && slot.key_len == len &&
+            std::memcmp(t->vocab_keys.data + slot.key_off, ptr, len) == 0) {
+            out_id = slot.token_id;
+            return true;
+        }
+        idx = (idx + 1u) & t->vocab_mask;
+    }
+}
+
+static inline int32_t lookup_astral(const BpeTables* t, uint32_t cp) {
+    if (!t->astral_table) return -1;
+    uint32_t idx = hash_cp(cp) & t->astral_mask;
+    while (true) {
+        const AstralSlot& slot = t->astral_table[idx];
+        if (slot.cp == cp) return slot.token_id;
+        if (slot.cp == 0u) return -1;
+        idx = (idx + 1u) & t->astral_mask;
+    }
+}
+
+static inline bool lookup_merge(
+    const BpeTables* t, int32_t left, int32_t right, uint32_t& out_rank, int32_t& out_merged
+) {
+    uint64_t key = ((uint64_t)(uint32_t)left << 32) | (uint32_t)right;
+    uint32_t idx = (uint32_t)hash_pair(key, t->merge_shift);
+    while (true) {
+        const MergeSlot& slot = t->merge_table[idx];
+        if (slot.key == key) {
+            out_rank = slot.rank;
+            out_merged = slot.merged_id;
+            return true;
+        }
+        if (slot.key == kEmptyMergeKey) return false;
+        idx = (idx + 1u) & t->merge_mask;
+    }
+}
+
+bool run_heap_merges(BpeEncoder& enc, uint32_t n);
+void destroy_pack_scratch(PackScratch* p);
 
 }  // namespace halo_bpe
 

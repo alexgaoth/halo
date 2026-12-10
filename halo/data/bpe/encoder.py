@@ -10,7 +10,9 @@ import fcntl
 import hashlib
 import logging
 import os
+import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import tempfile
@@ -50,14 +52,45 @@ TEKKEN_PATTERN = (
     r"\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
 
-_BASE_COMPILE_FLAGS: tuple[str, ...] = ("-std=c++17", "-fPIC", "-fvisibility=hidden")
+_BASE_COMPILE_FLAGS: tuple[str, ...] = (
+    "-std=c++17",
+    "-fPIC",
+    "-fvisibility=hidden",
+    "-fno-exceptions",
+    "-fno-rtti",
+    "-fno-asynchronous-unwind-tables",
+    "-pipe",
+)
 _LINK_FLAGS: tuple[str, ...] = ("-shared",)
-_HEADERS: tuple[str, ...] = ("bpe_internal.h", "unicode_tables.h")
+_BUILD_SCRIPT_TEMPLATE = (
+    "rc=0\n"
+    "{compile_lines}\n"
+    "for pid in {pid_vars}; do\n"
+    '  wait "$pid" || rc=$?\n'
+    "done\n"
+    'if [ "$rc" -ne 0 ]; then\n'
+    '  exit "$rc"\n'
+    "fi\n"
+    "exec {link_cmd} >{link_log} 2>&1\n"
+)
+_ABORT_WAIT_TIMEOUT_S = 2.0
+_PGID_POLL_INTERVAL_S = 0.01
+_HEADERS: tuple[str, ...] = (
+    "bpe_internal.h",
+    "bpe_json_internal.h",
+    "bpe_o200k_internal.h",
+    "unicode_tables.h",
+)
 _TRANSLATION_UNITS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("bpe_scanner_o200k.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
+    ("bpe_scanner_qwen2.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
     ("bpe_encoder.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
-    ("bpe_scanners.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
-    ("bpe_tables.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
     ("bpe_json_builder.cpp", ("-O1", *_BASE_COMPILE_FLAGS)),
+    ("bpe_pack_bfd.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
+    ("bpe_scanner_tekken.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
+    ("bpe_char.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
+    ("bpe_tables.cpp", ("-O0", *_BASE_COMPILE_FLAGS)),
+    ("bpe_batch.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
 )
 _ERR_BUF_LEN = 512
 _INT32_MAX = 0x7FFFFFFF
@@ -95,6 +128,7 @@ _PROBE_TEXTS: tuple[str, ...] = (
 _loaded_libs: dict[str, ctypes.CDLL] = {}
 _encoder_cache: dict[str, Encoder] = {}
 _compiler_version: str | None = None
+_link_cmd: tuple[str, ...] | None = None
 _build_failure_warned: set[str] = set()
 _warm_build: _PendingBuild | None = None
 
@@ -103,8 +137,21 @@ class NativeBuildError(RuntimeError):
     """Raised when compiling or loading the native BPE shared library fails."""
 
 
+def _resolve_link_cmd() -> tuple[str, ...]:
+    global _link_cmd
+    if _link_cmd is None:
+        linker = "gcc" if shutil.which("gcc") is not None else "g++"
+        flags = list(_LINK_FLAGS)
+        if linker == "g++":
+            flags.append("-nostdlib++")
+        if shutil.which("ld.gold") is not None:
+            flags.append("-fuse-ld=gold")
+        _link_cmd = (linker, *flags)
+    return _link_cmd
+
+
 class _PendingBuild:
-    """Parallel per-TU compile and link running in its own staging directory."""
+    """Parallel per-TU compile and link running under one session-isolated ``/bin/sh`` process group."""
 
     def __init__(self, src_dir: Path, target_dir: Path, target_so: Path, digest: str) -> None:
         self.src_dir = src_dir
@@ -114,64 +161,66 @@ class _PendingBuild:
         self.pid = os.getpid()
         self.stage_dir: Path | None = None
         self.out_so: Path | None = None
-        self.procs: list[subprocess.Popen[str]] = []
-        self._obj_paths: list[Path] = []
-        self._lock = threading.Lock()
-        self._cancel = threading.Event()
-        self._error: NativeBuildError | None = None
-        self._thread: threading.Thread | None = None
+        self.proc: subprocess.Popen[bytes] | None = None
+        self._pgid: int | None = None
+        self._log_paths: list[Path] = []
 
     def start(self) -> None:
-        """Create a unique staging dir, spawn parallel ``g++ -c`` children, and start the link thread."""
+        """Create a unique staging dir, write ``build.sh``, and launch ``/bin/sh`` in its own session."""
         self.target_dir.mkdir(parents=True, exist_ok=True)
         stage_dir = Path(tempfile.mkdtemp(prefix=f".bpe_build_{self.digest}_{self.pid}_", dir=self.target_dir))
         self.stage_dir = stage_dir
         self.out_so = stage_dir / "bpe_encoder.so"
         try:
-            for src_name, flags in _TRANSLATION_UNITS:
-                src_path = self.src_dir / src_name
-                obj_path = stage_dir / f"{src_path.stem}.o"
-                cmd = ["g++", *flags, "-I", str(self.src_dir), "-c", str(src_path), "-o", str(obj_path)]
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                self.procs.append(proc)
-                self._obj_paths.append(obj_path)
-            self._thread = threading.Thread(target=self._run, name="halo-bpe-build", daemon=True)
-            self._thread.start()
+            script_path = self._write_build_script(stage_dir, self.out_so)
+            try:
+                self.proc = subprocess.Popen(
+                    ["/bin/sh", str(script_path)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                raise NativeBuildError(f"Native BPE build failed to start: {exc}") from exc
+            self._pgid = self.proc.pid
         except BaseException:
-            for proc in self.procs:
-                if proc.returncode is None:
-                    with contextlib.suppress(OSError):
-                        proc.terminate()
-                with contextlib.suppress(OSError):
-                    proc.communicate()
-            self._thread = None
             self.cleanup()
             raise
 
     def wait(self) -> None:
-        """Block until the compile-and-link thread finishes."""
-        if self._thread is not None:
-            self._thread.join()
+        """Block until the compile-and-link runner process exits."""
+        if self.proc is not None:
+            self.proc.wait()
 
     def finish(self) -> Path:
         """Wait for completion and return the staged ``.so`` path, or raise :class:`NativeBuildError`."""
-        self.wait()
-        if self._error is not None:
-            raise self._error
+        if self.proc is None:
+            raise NativeBuildError("Native BPE build was not started.")
+        rc = self.proc.wait()
+        if rc != 0:
+            details = self._read_failure_logs()
+            raise NativeBuildError(f"Native BPE build failed (exit {rc}):\n{details}")
         if self.out_so is None or not self.out_so.is_file():
             raise NativeBuildError("Native BPE compilation produced no shared library.")
         return self.out_so
 
     def abort(self) -> None:
-        """Cancel the build, reap all ``g++`` children, and remove the staging directory."""
-        self._cancel.set()
-        with self._lock:
-            active = list(self.procs)
-        for proc in active:
-            if proc.returncode is None:
-                with contextlib.suppress(OSError):
-                    proc.terminate()
-        self.wait()
+        """Terminate the build process group, reap the runner, and remove the staging directory."""
+        proc = self.proc
+        pgid = self._pgid
+        self._pgid = None
+        if proc is not None and pgid is not None:
+            if proc.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(pgid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=_ABORT_WAIT_TIMEOUT_S)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(pgid, signal.SIGKILL)
+                    proc.wait()
+            self._drain_process_group(pgid)
         self.cleanup()
 
     def cleanup(self) -> None:
@@ -179,35 +228,69 @@ class _PendingBuild:
         if self.stage_dir is not None:
             shutil.rmtree(self.stage_dir, ignore_errors=True)
 
-    def _run(self) -> None:
-        compile_err: NativeBuildError | None = None
-        for proc in list(self.procs):
-            stdout, stderr = proc.communicate()
-            if proc.returncode != 0 and compile_err is None and not self._cancel.is_set():
-                compile_err = NativeBuildError(
-                    f"Native BPE compilation failed (exit {proc.returncode}):\n{stderr or stdout}"
-                )
-        if compile_err is not None:
-            self._error = compile_err
-            return
-        if self._cancel.is_set() or self.out_so is None:
-            return
+    def _write_build_script(self, stage_dir: Path, out_so: Path) -> Path:
+        compile_lines: list[str] = []
+        pid_vars: list[str] = []
+        obj_paths: list[Path] = []
+        self._log_paths = []
+        for idx, (src_name, flags) in enumerate(_TRANSLATION_UNITS):
+            src_path = self.src_dir / src_name
+            obj_path = stage_dir / f"{src_path.stem}.o"
+            log_path = stage_dir / f"{src_path.stem}.log"
+            cmd = ["g++", *flags, "-I", str(self.src_dir), "-c", str(src_path), "-o", str(obj_path)]
+            quoted_cmd = " ".join(shlex.quote(arg) for arg in cmd)
+            quoted_log = shlex.quote(str(log_path))
+            compile_lines.append(f"{quoted_cmd} >{quoted_log} 2>&1 &\np{idx}=$!")
+            pid_vars.append(f'"$p{idx}"')
+            obj_paths.append(obj_path)
+            self._log_paths.append(log_path)
 
-        link_cmd = ["g++", *_LINK_FLAGS, *(str(p) for p in self._obj_paths), "-o", str(self.out_so)]
-        with self._lock:
-            if self._cancel.is_set():
-                return
+        link_log = stage_dir / "link.log"
+        self._log_paths.append(link_log)
+        link_cmd = [*_resolve_link_cmd(), *(str(p) for p in obj_paths), "-o", str(out_so)]
+        script_body = _BUILD_SCRIPT_TEMPLATE.format(
+            compile_lines="\n".join(compile_lines),
+            pid_vars=" ".join(pid_vars),
+            link_cmd=" ".join(shlex.quote(arg) for arg in link_cmd),
+            link_log=shlex.quote(str(link_log)),
+        )
+        script_path = stage_dir / "build.sh"
+        script_path.write_text(script_body, encoding="utf-8")
+        return script_path
+
+    def _read_failure_logs(self) -> str:
+        chunks: list[str] = []
+        for log_path in self._log_paths:
+            with contextlib.suppress(OSError):
+                output = log_path.read_text(encoding="utf-8", errors="replace").strip()
+                if output:
+                    chunks.append(f"[{log_path.name}]\n{output}")
+        return "\n".join(chunks) if chunks else "(no compiler or linker output captured)"
+
+    @staticmethod
+    def _drain_process_group(pgid: int) -> None:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pgid, signal.SIGTERM)
+        deadline = time.monotonic() + _ABORT_WAIT_TIMEOUT_S
+        while time.monotonic() < deadline:
             try:
-                link_proc = subprocess.Popen(link_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            except OSError as exc:
-                self._error = NativeBuildError(f"Native BPE link failed to start: {exc}")
+                os.killpg(pgid, 0)
+            except (ProcessLookupError, PermissionError):
                 return
-            self.procs.append(link_proc)
-        stdout, stderr = link_proc.communicate()
-        if link_proc.returncode != 0 and not self._cancel.is_set():
-            self._error = NativeBuildError(
-                f"Native BPE link failed (exit {link_proc.returncode}):\n{stderr or stdout}"
-            )
+            time.sleep(_PGID_POLL_INTERVAL_S)
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pgid, signal.SIGKILL)
+        kill_deadline = time.monotonic() + _ABORT_WAIT_TIMEOUT_S
+        while time.monotonic() < kill_deadline:
+            try:
+                os.killpg(pgid, 0)
+            except (ProcessLookupError, PermissionError):
+                return
+            time.sleep(_PGID_POLL_INTERVAL_S)
 
 
 def _resolve_cache_dir() -> Path:
@@ -354,7 +437,9 @@ def _resolve_build_target(cache_dir: Path | None) -> tuple[Path, Path, str, Path
         hasher.update(b"\x00")
         hasher.update(" ".join(flags).encode("utf-8"))
         hasher.update(b"\x00")
-    hasher.update(" ".join(_LINK_FLAGS).encode("utf-8"))
+    hasher.update(_BUILD_SCRIPT_TEMPLATE.encode("utf-8"))
+    hasher.update(b"\x00")
+    hasher.update(" ".join(_resolve_link_cmd()).encode("utf-8"))
     hasher.update(b"\x00")
     hasher.update(compiler_ver.encode("utf-8"))
     digest = hasher.hexdigest()[:24]
@@ -388,7 +473,7 @@ def warm_native_bpe_build(cache_dir: Path | None = None) -> Iterator[None]:
     pending = _PendingBuild(src_dir, target_dir, target_so, digest)
     try:
         pending.start()
-    except OSError as exc:
+    except (NativeBuildError, OSError) as exc:
         logger.debug("Skipping native BPE warm build: %s", exc)
         yield
         return
