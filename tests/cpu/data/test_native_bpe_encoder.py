@@ -1640,7 +1640,7 @@ def test_gemma4_cached_char_sp_parity():
 
 
 def test_native_bpe_exported_symbols_and_no_libstdcpp(tmp_path):
-    """Built shared library keeps -fvisibility=hidden with the exact 10 halo_* exports and no libstdc++ dep."""
+    """Built shared library keeps -fvisibility=hidden with the exact 12 halo_* exports and no libstdc++ dep."""
     so_path = bpe_encoder.build_shared_library(cache_dir=tmp_path)
     nm = subprocess.run(
         ["nm", "-D", "--defined-only", str(so_path)],
@@ -1666,6 +1666,8 @@ def test_native_bpe_exported_symbols_and_no_libstdcpp(tmp_path):
         "halo_bpe_free",
         "halo_bpe_scan_debug",
         "halo_pack_bfd",
+        "halo_parquet_decode_batch",
+        "halo_parquet_scan_column",
     }
     assert exported == expected
     ldd = subprocess.run(["ldd", str(so_path)], check=True, capture_output=True, text=True)

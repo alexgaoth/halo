@@ -82,13 +82,14 @@ _HEADERS: tuple[str, ...] = (
     "unicode_tables.h",
 )
 _TRANSLATION_UNITS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("bpe_scanner_o200k.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
-    ("bpe_scanner_qwen2.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
+    ("bpe_char.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
+    ("bpe_parquet.cpp", ("-O1", *_BASE_COMPILE_FLAGS)),
     ("bpe_encoder.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
+    ("bpe_scanner_o200k.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
     ("bpe_json_builder.cpp", ("-O1", *_BASE_COMPILE_FLAGS)),
     ("bpe_pack_bfd.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
     ("bpe_scanner_tekken.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
-    ("bpe_char.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
+    ("bpe_scanner_qwen2.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
     ("bpe_tables.cpp", ("-O0", *_BASE_COMPILE_FLAGS)),
     ("bpe_batch.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
 )
@@ -418,6 +419,43 @@ def _configure_lib_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_uint32),
     ]
     lib.halo_pack_bfd.restype = ctypes.c_int
+
+    lib.halo_parquet_scan_column.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint8,
+        ctypes.c_uint64,
+        ctypes.c_uint32,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.halo_parquet_scan_column.restype = ctypes.c_int
+
+    lib.halo_parquet_decode_batch.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.halo_parquet_decode_batch.restype = ctypes.c_int
     return lib
 
 

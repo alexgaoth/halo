@@ -25,6 +25,7 @@ from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTok
 
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.bpe.encoder import resolve_cached_encoder_key, warm_native_bpe_build
+from halo.data.bpe.parquet import load_native_parquet_table
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import (
@@ -56,6 +57,9 @@ logger = logging.getLogger(__name__)
 
 # CPUs the bake's default worker count leaves to the tool's own process and the host.
 _BAKE_RESERVED_CPUS = 2
+
+# Set in forked _send_input_dataset children so an InMemoryTable never crosses the pipe.
+_prefer_disk_backed_load: bool = False
 
 
 @dataclass
@@ -129,9 +133,35 @@ def load_vlm_processor(config: PreprocessingConfig):
     return processor
 
 
+def _find_native_parquet_path(args: PrepareDatasetArguments) -> str | None:
+    if _prefer_disk_backed_load or args.test_size is not None:
+        return None
+    source_type, _bucket, key = parse_dataset_source(args.input)
+    if source_type != "local" or data_file_builder(key) != "parquet" or not os.path.isfile(key):
+        return None
+    return key
+
+
 def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
+
+    native_path = _find_native_parquet_path(args)
+    if native_path is not None:
+        table = load_native_parquet_table(native_path)
+        if table is not None:
+            stat = os.stat(native_path)
+            fingerprint = hashlib.md5(
+                f"{os.path.abspath(native_path)}:{stat.st_size}:{stat.st_mtime_ns}".encode()
+            ).hexdigest()[:16]
+            logger.info(f"Loading dataset from local file: {native_path}")
+            logger.info("No test split, using entire dataset as train")
+            dataset = DatasetDict({"train": Dataset(InMemoryTable(table), fingerprint=fingerprint)})
+            for split, ds in dataset.items():
+                logger.info(f"  {split}: {len(ds)} examples")
+                if ds.column_names:
+                    logger.info(f"    columns: {ds.column_names}")
+            return dataset
 
     dataset = load_dataset_from_source(args.input)
 
@@ -307,13 +337,18 @@ def bake(
 
 def _send_input_dataset(args: PrepareDatasetArguments, recv_conn: Connection, send_conn: Connection) -> None:
     """Forked child: send ``load_input_dataset(args)``, or the exception it raised, to the parent."""
+    global _prefer_disk_backed_load
     recv_conn.close()
     # The child's progress bars would run into the parent's log lines on the shared stderr.
     disable_progress_bar()
+    # Keep forked-child loads disk-backed so an InMemoryTable never crosses the multiprocessing pipe.
+    _prefer_disk_backed_load = True
     try:
         result = load_input_dataset(args)
     except Exception as exc:
         result = exc
+    finally:
+        _prefer_disk_backed_load = False
     with contextlib.suppress(BrokenPipeError):
         send_conn.send(result)
 

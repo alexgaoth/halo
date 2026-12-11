@@ -288,8 +288,12 @@ collects the result (or compiles lazily on other paths) before verifying parity 
 `--test_size`), `run_dataset_preparation` validates the Parquet schema up front (refusing unconsumed image
 columns and missing declared columns) and reads the projected columns via PyArrow on a worker thread overlapped with
 tokenizer and native-BPE setup; native-BPE runs stay in memory with a deterministic fingerprint, while unsupported
-tokenizers spill once to a single scratch Arrow file so the forked fused path can memory-map it. Every other input
-loads in a forked child process, which sends the memory-mapped `DatasetDict` back over a pipe while the parent loads
+tokenizers spill once to a single scratch Arrow file so the forked fused path can memory-map it. Direct `load_input_dataset` calls on a single-row-group, null-free local `.parquet` file with flat `BYTE_ARRAY`
+string columns (`SNAPPY` or `UNCOMPRESSED`, `PLAIN`/`RLE`/`RLE_DICTIONARY`, no `--test_size`, `g++` present) check
+Parquet metadata first, then overlap `warm_native_bpe_build` with reading the file and decode all columns in parallel
+through the same shared library (`halo/data/bpe/parquet.py`), stamping a deterministic path/size/mtime fingerprint; any
+other file or a column reaching 2 GiB takes `Dataset.from_parquet`. Every other input
+loads in a forked child process (kept disk-backed so an `InMemoryTable` never crosses the pipe), which sends the memory-mapped `DatasetDict` back over a pipe while the parent loads
 the tokenizer or processor and builds the native encoder; the child is reaped before any worker pool forks. Within that call (and standalone `tokenize_dataset` calls via a reentrant scope), `tokenizer_memo_scope` (`halo/data/tokenizer_memo.py`)
 reads each tokenizer's `backend.to_str()`, its UTF-8 bytes and sha256 digest, and `len(tokenizer)` once and clears them on exit. When a batch carries a
 non-null Arrow `string` or `large_string` column, the encoder reads its UTF-8 and offset buffers directly, applies
