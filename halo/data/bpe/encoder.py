@@ -1,5 +1,5 @@
-"""Native C++ byte-level BPE encoder for allowlisted HuggingFace fast tokenizers, compiled lazily
-into a content-hashed cache with per-document NFC re-encoding and HF fallback for added tokens."""
+"""Native C++ BPE encoder for allowlisted HuggingFace fast tokenizers (byte-level and char-BPE), compiled
+lazily into a content-hashed cache with per-document NFC re-encoding and HF fallback for added tokens."""
 
 from __future__ import annotations
 
@@ -10,22 +10,24 @@ import fcntl
 import hashlib
 import logging
 import os
+import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import tempfile
 import threading
 import time
-import unicodedata
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pyarrow as pa
+from tokenizers import normalizers as hf_normalizers
 from transformers import PreTrainedTokenizerBase, PreTrainedTokenizerFast
 
-from halo.data.tokenizer_memo import tokenizer_backend_str
+from halo.data.tokenizer_memo import tokenizer_backend_utf8_and_sha256
 from halo.log import warn_once
 
 logger = logging.getLogger(__name__)
@@ -33,6 +35,7 @@ logger = logging.getLogger(__name__)
 SCANNER_QWEN2 = 0
 SCANNER_O200K = 1
 SCANNER_TEKKEN = 2
+SCANNER_CHAR_SP = 3
 
 QWEN2_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|"
@@ -49,14 +52,50 @@ TEKKEN_PATTERN = (
     r"\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
 
-_BASE_COMPILE_FLAGS: tuple[str, ...] = ("-std=c++17", "-fPIC", "-fvisibility=hidden")
+# Exact Rust NFC normalizer matching ``tokenizers`` without materializing a lazy ``AutoTokenizer``.
+_NFC_NORMALIZER = hf_normalizers.NFC()
+_SELF_PROBE_TEXTS: tuple[str, ...] = ("Hello, world! 12345", "a\tb\n  c", "caf\u00e9 \u65e5\u672c\u8a9e \U0001f680")
+
+_BASE_COMPILE_FLAGS: tuple[str, ...] = (
+    "-std=c++17",
+    "-fPIC",
+    "-fvisibility=hidden",
+    "-fno-exceptions",
+    "-fno-rtti",
+    "-fno-asynchronous-unwind-tables",
+    "-pipe",
+)
 _LINK_FLAGS: tuple[str, ...] = ("-shared",)
-_HEADERS: tuple[str, ...] = ("bpe_internal.h", "unicode_tables.h")
+_BUILD_SCRIPT_TEMPLATE = (
+    "rc=0\n"
+    "{compile_lines}\n"
+    "for pid in {pid_vars}; do\n"
+    '  wait "$pid" || rc=$?\n'
+    "done\n"
+    'if [ "$rc" -ne 0 ]; then\n'
+    '  exit "$rc"\n'
+    "fi\n"
+    "exec {link_cmd} >{link_log} 2>&1\n"
+)
+_ABORT_WAIT_TIMEOUT_S = 2.0
+_PGID_POLL_INTERVAL_S = 0.01
+_HEADERS: tuple[str, ...] = (
+    "bpe_internal.h",
+    "bpe_json_internal.h",
+    "bpe_o200k_internal.h",
+    "unicode_tables.h",
+)
 _TRANSLATION_UNITS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("bpe_char.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
+    ("bpe_parquet.cpp", ("-O1", *_BASE_COMPILE_FLAGS)),
     ("bpe_encoder.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
-    ("bpe_scanners.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
-    ("bpe_tables.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
+    ("bpe_scanner_o200k.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
     ("bpe_json_builder.cpp", ("-O1", *_BASE_COMPILE_FLAGS)),
+    ("bpe_pack_bfd.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
+    ("bpe_scanner_tekken.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
+    ("bpe_scanner_qwen2.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
+    ("bpe_tables.cpp", ("-O0", *_BASE_COMPILE_FLAGS)),
+    ("bpe_batch.cpp", ("-O3", *_BASE_COMPILE_FLAGS)),
 )
 _ERR_BUF_LEN = 512
 _INT32_MAX = 0x7FFFFFFF
@@ -80,12 +119,21 @@ _PROBE_TEXTS: tuple[str, ...] = (
     "longword" * 20 + " " + "x" * 150,
     "def f(x):\n\treturn x * 2  # comment\n\n\n   ",
     "embedded\x00nul\x00bytes",
+    "> </",
+    ">\u2581</",
+    "\u2581 ",
+    " \u2581",
+    "     ",
+    "a> </b",
+    "> </ literal \u2581 <0x41> <0x00> \x0c",
+    "astral in-vocab \U0001f602\U0001f525 and byte-fallback \U0001f63e\U00010fff",
 )
 
 # Process-local caches: lowercase per Halo mutable-module-state convention.
 _loaded_libs: dict[str, ctypes.CDLL] = {}
 _encoder_cache: dict[str, Encoder] = {}
 _compiler_version: str | None = None
+_link_cmd: tuple[str, ...] | None = None
 _build_failure_warned: set[str] = set()
 _warm_build: _PendingBuild | None = None
 
@@ -94,8 +142,21 @@ class NativeBuildError(RuntimeError):
     """Raised when compiling or loading the native BPE shared library fails."""
 
 
+def _resolve_link_cmd() -> tuple[str, ...]:
+    global _link_cmd
+    if _link_cmd is None:
+        linker = "gcc" if shutil.which("gcc") is not None else "g++"
+        flags = list(_LINK_FLAGS)
+        if linker == "g++":
+            flags.append("-nostdlib++")
+        if shutil.which("ld.gold") is not None:
+            flags.append("-fuse-ld=gold")
+        _link_cmd = (linker, *flags)
+    return _link_cmd
+
+
 class _PendingBuild:
-    """Parallel per-TU compile and link running in its own staging directory."""
+    """Parallel per-TU compile and link running under one session-isolated ``/bin/sh`` process group."""
 
     def __init__(self, src_dir: Path, target_dir: Path, target_so: Path, digest: str) -> None:
         self.src_dir = src_dir
@@ -105,64 +166,66 @@ class _PendingBuild:
         self.pid = os.getpid()
         self.stage_dir: Path | None = None
         self.out_so: Path | None = None
-        self.procs: list[subprocess.Popen[str]] = []
-        self._obj_paths: list[Path] = []
-        self._lock = threading.Lock()
-        self._cancel = threading.Event()
-        self._error: NativeBuildError | None = None
-        self._thread: threading.Thread | None = None
+        self.proc: subprocess.Popen[bytes] | None = None
+        self._pgid: int | None = None
+        self._log_paths: list[Path] = []
 
     def start(self) -> None:
-        """Create a unique staging dir, spawn parallel ``g++ -c`` children, and start the link thread."""
+        """Create a unique staging dir, write ``build.sh``, and launch ``/bin/sh`` in its own session."""
         self.target_dir.mkdir(parents=True, exist_ok=True)
         stage_dir = Path(tempfile.mkdtemp(prefix=f".bpe_build_{self.digest}_{self.pid}_", dir=self.target_dir))
         self.stage_dir = stage_dir
         self.out_so = stage_dir / "bpe_encoder.so"
         try:
-            for src_name, flags in _TRANSLATION_UNITS:
-                src_path = self.src_dir / src_name
-                obj_path = stage_dir / f"{src_path.stem}.o"
-                cmd = ["g++", *flags, "-I", str(self.src_dir), "-c", str(src_path), "-o", str(obj_path)]
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                self.procs.append(proc)
-                self._obj_paths.append(obj_path)
-            self._thread = threading.Thread(target=self._run, name="halo-bpe-build", daemon=True)
-            self._thread.start()
+            script_path = self._write_build_script(stage_dir, self.out_so)
+            try:
+                self.proc = subprocess.Popen(
+                    ["/bin/sh", str(script_path)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                raise NativeBuildError(f"Native BPE build failed to start: {exc}") from exc
+            self._pgid = self.proc.pid
         except BaseException:
-            for proc in self.procs:
-                if proc.returncode is None:
-                    with contextlib.suppress(OSError):
-                        proc.terminate()
-                with contextlib.suppress(OSError):
-                    proc.communicate()
-            self._thread = None
             self.cleanup()
             raise
 
     def wait(self) -> None:
-        """Block until the compile-and-link thread finishes."""
-        if self._thread is not None:
-            self._thread.join()
+        """Block until the compile-and-link runner process exits."""
+        if self.proc is not None:
+            self.proc.wait()
 
     def finish(self) -> Path:
         """Wait for completion and return the staged ``.so`` path, or raise :class:`NativeBuildError`."""
-        self.wait()
-        if self._error is not None:
-            raise self._error
+        if self.proc is None:
+            raise NativeBuildError("Native BPE build was not started.")
+        rc = self.proc.wait()
+        if rc != 0:
+            details = self._read_failure_logs()
+            raise NativeBuildError(f"Native BPE build failed (exit {rc}):\n{details}")
         if self.out_so is None or not self.out_so.is_file():
             raise NativeBuildError("Native BPE compilation produced no shared library.")
         return self.out_so
 
     def abort(self) -> None:
-        """Cancel the build, reap all ``g++`` children, and remove the staging directory."""
-        self._cancel.set()
-        with self._lock:
-            active = list(self.procs)
-        for proc in active:
-            if proc.returncode is None:
-                with contextlib.suppress(OSError):
-                    proc.terminate()
-        self.wait()
+        """Terminate the build process group, reap the runner, and remove the staging directory."""
+        proc = self.proc
+        pgid = self._pgid
+        self._pgid = None
+        if proc is not None and pgid is not None:
+            if proc.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(pgid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=_ABORT_WAIT_TIMEOUT_S)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(pgid, signal.SIGKILL)
+                    proc.wait()
+            self._drain_process_group(pgid)
         self.cleanup()
 
     def cleanup(self) -> None:
@@ -170,35 +233,69 @@ class _PendingBuild:
         if self.stage_dir is not None:
             shutil.rmtree(self.stage_dir, ignore_errors=True)
 
-    def _run(self) -> None:
-        compile_err: NativeBuildError | None = None
-        for proc in list(self.procs):
-            stdout, stderr = proc.communicate()
-            if proc.returncode != 0 and compile_err is None and not self._cancel.is_set():
-                compile_err = NativeBuildError(
-                    f"Native BPE compilation failed (exit {proc.returncode}):\n{stderr or stdout}"
-                )
-        if compile_err is not None:
-            self._error = compile_err
-            return
-        if self._cancel.is_set() or self.out_so is None:
-            return
+    def _write_build_script(self, stage_dir: Path, out_so: Path) -> Path:
+        compile_lines: list[str] = []
+        pid_vars: list[str] = []
+        obj_paths: list[Path] = []
+        self._log_paths = []
+        for idx, (src_name, flags) in enumerate(_TRANSLATION_UNITS):
+            src_path = self.src_dir / src_name
+            obj_path = stage_dir / f"{src_path.stem}.o"
+            log_path = stage_dir / f"{src_path.stem}.log"
+            cmd = ["g++", *flags, "-I", str(self.src_dir), "-c", str(src_path), "-o", str(obj_path)]
+            quoted_cmd = " ".join(shlex.quote(arg) for arg in cmd)
+            quoted_log = shlex.quote(str(log_path))
+            compile_lines.append(f"{quoted_cmd} >{quoted_log} 2>&1 &\np{idx}=$!")
+            pid_vars.append(f'"$p{idx}"')
+            obj_paths.append(obj_path)
+            self._log_paths.append(log_path)
 
-        link_cmd = ["g++", *_LINK_FLAGS, *(str(p) for p in self._obj_paths), "-o", str(self.out_so)]
-        with self._lock:
-            if self._cancel.is_set():
-                return
+        link_log = stage_dir / "link.log"
+        self._log_paths.append(link_log)
+        link_cmd = [*_resolve_link_cmd(), *(str(p) for p in obj_paths), "-o", str(out_so)]
+        script_body = _BUILD_SCRIPT_TEMPLATE.format(
+            compile_lines="\n".join(compile_lines),
+            pid_vars=" ".join(pid_vars),
+            link_cmd=" ".join(shlex.quote(arg) for arg in link_cmd),
+            link_log=shlex.quote(str(link_log)),
+        )
+        script_path = stage_dir / "build.sh"
+        script_path.write_text(script_body, encoding="utf-8")
+        return script_path
+
+    def _read_failure_logs(self) -> str:
+        chunks: list[str] = []
+        for log_path in self._log_paths:
+            with contextlib.suppress(OSError):
+                output = log_path.read_text(encoding="utf-8", errors="replace").strip()
+                if output:
+                    chunks.append(f"[{log_path.name}]\n{output}")
+        return "\n".join(chunks) if chunks else "(no compiler or linker output captured)"
+
+    @staticmethod
+    def _drain_process_group(pgid: int) -> None:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pgid, signal.SIGTERM)
+        deadline = time.monotonic() + _ABORT_WAIT_TIMEOUT_S
+        while time.monotonic() < deadline:
             try:
-                link_proc = subprocess.Popen(link_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            except OSError as exc:
-                self._error = NativeBuildError(f"Native BPE link failed to start: {exc}")
+                os.killpg(pgid, 0)
+            except (ProcessLookupError, PermissionError):
                 return
-            self.procs.append(link_proc)
-        stdout, stderr = link_proc.communicate()
-        if link_proc.returncode != 0 and not self._cancel.is_set():
-            self._error = NativeBuildError(
-                f"Native BPE link failed (exit {link_proc.returncode}):\n{stderr or stdout}"
-            )
+            time.sleep(_PGID_POLL_INTERVAL_S)
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pgid, signal.SIGKILL)
+        kill_deadline = time.monotonic() + _ABORT_WAIT_TIMEOUT_S
+        while time.monotonic() < kill_deadline:
+            try:
+                os.killpg(pgid, 0)
+            except (ProcessLookupError, PermissionError):
+                return
+            time.sleep(_PGID_POLL_INTERVAL_S)
 
 
 def _resolve_cache_dir() -> Path:
@@ -294,6 +391,15 @@ def _configure_lib_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.halo_bpe_scan_debug.restype = ctypes.c_int
 
+    lib.halo_bpe_char_sp_split_info.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.halo_bpe_char_sp_split_info.restype = ctypes.c_int
+
     lib.halo_bpe_clone_state.argtypes = [ctypes.c_void_p]
     lib.halo_bpe_clone_state.restype = ctypes.c_void_p
 
@@ -317,6 +423,43 @@ def _configure_lib_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_uint32),
     ]
     lib.halo_pack_bfd.restype = ctypes.c_int
+
+    lib.halo_parquet_scan_column.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint8,
+        ctypes.c_uint64,
+        ctypes.c_uint32,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.halo_parquet_scan_column.restype = ctypes.c_int
+
+    lib.halo_parquet_decode_batch.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.halo_parquet_decode_batch.restype = ctypes.c_int
     return lib
 
 
@@ -336,7 +479,9 @@ def _resolve_build_target(cache_dir: Path | None) -> tuple[Path, Path, str, Path
         hasher.update(b"\x00")
         hasher.update(" ".join(flags).encode("utf-8"))
         hasher.update(b"\x00")
-    hasher.update(" ".join(_LINK_FLAGS).encode("utf-8"))
+    hasher.update(_BUILD_SCRIPT_TEMPLATE.encode("utf-8"))
+    hasher.update(b"\x00")
+    hasher.update(" ".join(_resolve_link_cmd()).encode("utf-8"))
     hasher.update(b"\x00")
     hasher.update(compiler_ver.encode("utf-8"))
     digest = hasher.hexdigest()[:24]
@@ -370,7 +515,7 @@ def warm_native_bpe_build(cache_dir: Path | None = None) -> Iterator[None]:
     pending = _PendingBuild(src_dir, target_dir, target_so, digest)
     try:
         pending.start()
-    except OSError as exc:
+    except (NativeBuildError, OSError) as exc:
         logger.debug("Skipping native BPE warm build: %s", exc)
         yield
         return
@@ -455,8 +600,10 @@ def load_shared_library(cache_dir: Path | None = None) -> ctypes.CDLL:
     return lib
 
 
-def _unpack_json_meta(meta: bytes) -> tuple[bool, list[str], list[str]]:
-    """Decode the metadata buffer returned by ``halo_bpe_create_from_json``."""
+def _unpack_json_meta_full(
+    meta: bytes,
+) -> tuple[bool, list[str], list[str], int, int, list[tuple[int, str]]]:
+    """Decode the full metadata buffer returned by ``halo_bpe_create_from_json``."""
     has_nfc_u32, num_probes = struct.unpack_from("<II", meta, 0)
     pos = 8
     probes: list[str] = []
@@ -473,14 +620,28 @@ def _unpack_json_meta(meta: bytes) -> tuple[bool, list[str], list[str]]:
         pos += 4
         nfc_cands.append(meta[pos : pos + slen].decode("utf-8"))
         pos += slen
-    return bool(has_nfc_u32), probes, nfc_cands
+    vocab_count, extra_added, num_simple = struct.unpack_from("<III", meta, pos)
+    pos += 12
+    simple_probes: list[tuple[int, str]] = []
+    for _ in range(num_simple):
+        tid, slen = struct.unpack_from("<iI", meta, pos)
+        pos += 8
+        simple_probes.append((tid, meta[pos : pos + slen].decode("utf-8")))
+        pos += slen
+    return bool(has_nfc_u32), probes, nfc_cands, vocab_count, extra_added, simple_probes
+
+
+def _unpack_json_meta(meta: bytes) -> tuple[bool, list[str], list[str]]:
+    """Decode the core ``(has_nfc, probes, nfc_cands)`` metadata returned by ``halo_bpe_create_from_json``."""
+    has_nfc, probes, nfc_cands, _, _, _ = _unpack_json_meta_full(meta)
+    return has_nfc, probes, nfc_cands
 
 
 def _apply_nfc_added_patterns(lib: ctypes.CDLL, handle: int, nfc_cands: list[str]) -> None:
     """Add NFC-normalized variants of non-ASCII ``normalized: true`` added tokens to the C++ trie."""
     extra_bytes: list[bytes] = []
     for content in nfc_cands:
-        nfc_content = unicodedata.normalize("NFC", content)
+        nfc_content = _NFC_NORMALIZER.normalize_str(content)
         if nfc_content and nfc_content != content:
             extra_bytes.append(nfc_content.encode("utf-8"))
     if not extra_bytes:
@@ -631,13 +792,26 @@ def pack_bfd_table(
 class Encoder:
     """Native byte-level BPE encoder with shared read-only tables, per-thread worker state, and HF fallback."""
 
-    def __init__(self, backend_tokenizer: Any, lib: ctypes.CDLL, handle: int) -> None:
+    def __init__(
+        self,
+        backend_tokenizer: Any,
+        lib: ctypes.CDLL,
+        handle: int,
+        *,
+        backend_getter: Callable[[], Any] | None = None,
+    ) -> None:
         self._backend = backend_tokenizer
+        self._backend_getter = backend_getter
         self._lib = lib
         self._handle: int | None = handle
         self._fallback_lock = threading.Lock()
         self.total_docs = 0
         self.fallback_docs = 0
+
+    def _resolve_backend(self) -> Any:
+        if self._backend is None and self._backend_getter is not None:
+            self._backend = self._backend_getter()
+        return self._backend
 
     def encode_batch(self, texts: list[str]) -> list[list[int]]:
         """Encode ``texts`` matching ``backend_tokenizer.encode_batch_fast(texts, add_special_tokens=False)``."""
@@ -688,16 +862,18 @@ class Encoder:
         add_eos: bool,
         eos_id: int | None,
         include_attention_mask: bool,
+        state_handle: int | None = None,
     ) -> pa.Table:
         """Encode a non-null ``string`` or ``large_string`` Arrow array directly into a ``pa.Table`` of ``input_ids``
         (and ``attention_mask`` when requested), dropping empty strings and empty post-truncation rows."""
+        handle = self._handle if state_handle is None else state_handle
         offsets, ids, _kept, needs_shrink = self._encode_arrow_arrays(
             arr,
             truncate=truncate,
             cap=cap,
             add_eos=add_eos,
             eos_id=eos_id,
-            handle=self._handle,
+            handle=handle,
         )
         if needs_shrink:
             total_tokens = int(offsets[-1])
@@ -922,9 +1098,8 @@ class Encoder:
         empty = np.empty(0, dtype=np.int32)
         resolved: list[np.ndarray] = [empty] * len(fb_texts)
         if nfc_positions:
-            with self._fallback_lock:
-                normalize_str = self._backend.normalizer.normalize_str
-                norm_texts = [normalize_str(fb_texts[k]) for k in nfc_positions]
+            normalize_str = _NFC_NORMALIZER.normalize_str
+            norm_texts = [normalize_str(fb_texts[k]) for k in nfc_positions]
             norm_ids, norm_offsets, norm_fb_flags, _ = self._encode_native_batch(
                 norm_texts, check_nfc=False, handle=handle
             )
@@ -938,7 +1113,8 @@ class Encoder:
         if hf_positions:
             hf_texts = [fb_texts[k] for k in hf_positions]
             with self._fallback_lock:
-                hf_encodings = self._backend.encode_batch_fast(hf_texts, add_special_tokens=False)
+                backend = self._resolve_backend()
+                hf_encodings = backend.encode_batch_fast(hf_texts, add_special_tokens=False)
                 self.fallback_docs += len(hf_positions)
             for k, enc in zip(hf_positions, hf_encodings, strict=True):
                 resolved[k] = np.asarray(enc.ids, dtype=np.int32)
@@ -1019,8 +1195,54 @@ def _verify_parity_probe(encoder: Encoder, backend_tokenizer: Any, probes: list[
     encoder.reset_stats()
 
 
+def _is_lazy_tokenizer(tokenizer: Any) -> bool:
+    return callable(getattr(tokenizer, "native_json_key_and_bytes", None))
+
+
+def _verify_lazy_self_probe(
+    encoder: Encoder,
+    tokenizer: Any,
+    vocab_count: int,
+    extra_added: int,
+    simple_probes: list[tuple[int, str]],
+    name: str,
+) -> None:
+    """HF-free self-probe verifying C++ table sizes, ASCII/UTF-8 encoding, and native added/special token IDs."""
+    total_len = vocab_count + extra_added
+    if tokenizer.vocab_size != vocab_count or len(tokenizer) != total_len:
+        raise ValueError(
+            f"Native BPE self-probe vocab size mismatch ({name}): proxy=({tokenizer.vocab_size}, {len(tokenizer)}), "
+            f"native=({vocab_count}, {total_len})."
+        )
+    text_ids = encoder.encode_batch(list(_SELF_PROBE_TEXTS))
+    if encoder.fallback_docs != 0 or any(
+        not ids or any(tid < 0 or tid >= total_len for tid in ids) for ids in text_ids
+    ):
+        raise ValueError(f"Native BPE self-probe failed on base text ({name}): fallbacks={encoder.fallback_docs}.")
+    expected_pairs = [(tok, tid) for tid, tok in simple_probes]
+    simple_specials = getattr(tokenizer, "simple_special_tokens", frozenset())
+    for tok, tid in (
+        (tokenizer.eos_token, tokenizer.eos_token_id),
+        (tokenizer.pad_token, tokenizer.pad_token_id),
+        (tokenizer.bos_token, tokenizer.bos_token_id),
+    ):
+        if tok is not None and tid is not None:
+            if tid < 0 or tid >= total_len:
+                raise ValueError(f"Native BPE self-probe special token {tok!r} id {tid} out of range ({name}).")
+            if tok in simple_specials:
+                expected_pairs.append((tok, tid))
+    if expected_pairs:
+        deduped = list(dict.fromkeys(expected_pairs))
+        got_ids = encoder.encode_batch([tok for tok, _ in deduped])
+        if encoder.fallback_docs != 0 or any(got != [exp] for (_, exp), got in zip(deduped, got_ids, strict=True)):
+            raise ValueError(f"Native BPE self-probe failed on added/special tokens ({name}).")
+    encoder.reset_stats()
+
+
 def supports_fast_batch_encode(tokenizer: Any) -> bool:
     """True when ``tokenizer`` routes plain batch calls straight to Rust ``encode_batch_fast`` without changing ids."""
+    if _is_lazy_tokenizer(tokenizer):
+        return True
     if not isinstance(tokenizer, PreTrainedTokenizerFast):
         return False
     cls = type(tokenizer)
@@ -1041,6 +1263,8 @@ def supports_fast_batch_encode(tokenizer: Any) -> bool:
 
 def _resolve_tokenizer_key(tokenizer: Any) -> tuple[str, bytes] | None:
     """Return ``(sha256_key, serialized_utf8)`` for an eligible fast tokenizer, or None."""
+    if _is_lazy_tokenizer(tokenizer):
+        return tokenizer.native_json_key_and_bytes()
     if not supports_fast_batch_encode(tokenizer):
         logger.debug(
             "Native BPE encoder unsupported for tokenizer: ineligible for fast batch encode (%s)",
@@ -1051,8 +1275,8 @@ def _resolve_tokenizer_key(tokenizer: Any) -> tuple[str, bytes] | None:
     if not callable(getattr(backend, "to_str", None)):
         logger.debug("Native BPE encoder unsupported for tokenizer: backend_tokenizer missing to_str")
         return None
-    serialized_bytes = tokenizer_backend_str(backend).encode("utf-8")
-    return hashlib.sha256(serialized_bytes).hexdigest(), serialized_bytes
+    serialized_bytes, digest = tokenizer_backend_utf8_and_sha256(backend)
+    return digest, serialized_bytes
 
 
 def _build_verified_encoder(
@@ -1089,18 +1313,27 @@ def _build_verified_encoder(
         lib.halo_bpe_free(meta_ptr)
 
     try:
-        has_nfc, probe_tokens, nfc_cands = _unpack_json_meta(meta_bytes)
+        has_nfc, probe_tokens, nfc_cands, vocab_count, extra_added, simple_probes = _unpack_json_meta_full(meta_bytes)
         if has_nfc and nfc_cands:
             _apply_nfc_added_patterns(lib, handle, nfc_cands)
     except BaseException:
         lib.halo_bpe_destroy(handle)
         raise
 
+    name = getattr(tokenizer, "name_or_path", type(tokenizer).__name__)
+    if _is_lazy_tokenizer(tokenizer):
+        encoder = Encoder(None, lib, handle, backend_getter=lambda: tokenizer.backend_tokenizer)
+        try:
+            _verify_lazy_self_probe(encoder, tokenizer, vocab_count, extra_added, simple_probes, name)
+        except BaseException:
+            encoder.close()
+            raise
+        return encoder
+
     backend = tokenizer.backend_tokenizer
     encoder = Encoder(backend, lib, handle)
     try:
         probes = _build_probe_texts(probe_tokens)
-        name = getattr(tokenizer, "name_or_path", type(tokenizer).__name__)
         _verify_parity_probe(encoder, backend, probes, name)
     except BaseException:
         encoder.close()

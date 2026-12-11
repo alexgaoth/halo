@@ -273,12 +273,20 @@ copies, plus the baked dataset for an S3 or Hub output. The directory is named a
 output first removes the copies a killed bake left there. Completion-only labels are stored at the integer
 width of `input_ids` (`int32`).
 
-For unmodified fast tokenizers on the allowlisted byte-level BPE pipelines (`NFC` or null normalizer, Qwen2, o200k or
-tekken regex split with `ByteLevel`, plain BPE with optional `ignore_merges`; `halo/data/bpe/encoder.py`), the batched
-text path uses a native C++ encoder whose sources compile in parallel per translation unit (`g++ -c` then `g++ -shared`,
-keyed by every source/header file, per-unit flags, and compiler version) and parse `backend.to_str()` UTF-8 bytes
-directly in C++ to validate the pipeline, construct the BPE tables, and extract parity-probe tokens (adding Python
-`unicodedata.normalize("NFC", ...)` variants for any non-ASCII normalized added tokens under an `NFC` normalizer). On a
+For unmodified fast tokenizers on the allowlisted BPE pipelines — byte-level (`NFC` or null normalizer, Qwen2, o200k or
+tekken regex split with `ByteLevel`, plain BPE with optional `ignore_merges`) and char-BPE (`Replace(" " -> "▁")`
+normalizer, `Split(" ", MergedWithPrevious)` pre-tokenizer, BPE with `byte_fallback` over `<0x00>`–`<0xFF>` and
+`normalized: false` added tokens, such as Gemma 4; `halo/data/bpe/encoder.py`) — the batched
+text path uses a native C++ encoder whose sources compile in parallel per translation unit (`g++ -c` then a C-runtime `-shared` link,
+keyed by every source/header file, per-unit flags, build script template, link command, and compiler version) and parse `backend.to_str()` UTF-8 bytes
+directly in C++ to validate the pipeline, construct the BPE tables, and extract parity-probe tokens (adding Rust
+`tokenizers.normalizers.NFC()` variants for any non-ASCII normalized added tokens under an `NFC` normalizer). For
+local non-VLM `--mode text` bakes without completion masking, `chat_template` overrides, `trust_remote_code`, or
+`gigatoken`, `load_tokenizer` returns a `LazyFastTokenizer` (`halo/data/bpe/lazy_tokenizer.py`) after verifying strict
+`tokenizer_config.json` vs `tokenizer.json` equivalence (allowlisted unmodified fast class, no `auto_map`, null
+padding/truncation, no unrepresented added/special tokens or mutating flags), avoiding eager `AutoTokenizer` load and
+verifying the built native encoder with an HF-free self-probe while delegating `.backend_tokenizer` and any other
+unimplemented attribute lazily under a lock. On a
 non-VLM `--mode text` bake with the `hf` backend, `warm_native_bpe_build` starts the parallel build in a per-attempt
 staging directory under `$XDG_CACHE_HOME` or `$TMPDIR` while the tokenizer and dataset load, and `build_shared_library`
 collects the result (or compiles lazily on other paths) before verifying parity against the HF backend. For a local
@@ -286,23 +294,32 @@ collects the result (or compiles lazily on other paths) before verifying parity 
 `--test_size`), `run_dataset_preparation` validates the Parquet schema up front (refusing unconsumed image
 columns and missing declared columns) and reads the projected columns via PyArrow on a worker thread overlapped with
 tokenizer and native-BPE setup; native-BPE runs stay in memory with a deterministic fingerprint, while unsupported
-tokenizers spill once to a single scratch Arrow file so the forked fused path can memory-map it. Every other input
-loads in a forked child process, which sends the memory-mapped `DatasetDict` back over a pipe while the parent loads
-the tokenizer or processor and builds the native encoder; the child is reaped before any worker pool forks. Within that call, `tokenizer_memo_scope` (`halo/data/tokenizer_memo.py`)
-reads each tokenizer's `backend.to_str()` and `len(tokenizer)` once and clears them on exit. When a batch carries a
+tokenizers spill once to a single scratch Arrow file so the forked fused path can memory-map it. Direct `load_input_dataset` calls on a single-row-group, null-free local `.parquet` file with flat `BYTE_ARRAY`
+string columns (`SNAPPY` or `UNCOMPRESSED`, `PLAIN`/`RLE`/`RLE_DICTIONARY`, no `--test_size`, `g++` present) check
+Parquet metadata first, then overlap `warm_native_bpe_build` with reading the file and decode all columns in parallel
+through the same shared library (`halo/data/bpe/parquet.py`), stamping a deterministic path/size/mtime fingerprint; any
+other file or a column reaching 2 GiB takes `Dataset.from_parquet`. Every other input
+loads in a forked child process (kept disk-backed so an `InMemoryTable` never crosses the pipe), which sends the memory-mapped `DatasetDict` back over a pipe while the parent loads
+the tokenizer or processor and builds the native encoder; the child is reaped before any worker pool forks. Within that call (and standalone `tokenize_dataset` calls via a reentrant scope), `tokenizer_memo_scope` (`halo/data/tokenizer_memo.py`)
+reads each tokenizer's `backend.to_str()`, its UTF-8 bytes and sha256 digest, and `len(tokenizer)` once and clears them on exit. When a batch carries a
 non-null Arrow `string` or `large_string` column, the encoder reads its UTF-8 and offset buffers directly, applies
 truncation and EOS append in C++ into Python-owned buffers, splices any per-document fallback rows, and returns a
 PyArrow table without materializing Python lists; plain mappings and null-bearing batches stay on the Python path.
-Documents with non-NFC-inert codepoints (and no raw added tokens) under an `NFC` normalizer are normalized with the
-backend's Rust normalizer and re-encoded natively with the inertness check off; documents that contain an added token
-before or after normalization, or invalid UTF-8, fall back per document to HF. A missing or failing `g++` build warns
+Documents with non-NFC-inert codepoints (and no raw added tokens) under an `NFC` normalizer are normalized with
+`tokenizers.normalizers.NFC()` and re-encoded natively with the inertness check off; under a null normalizer without
+`lstrip` added tokens, simple added tokens (`lstrip=rstrip=single_word=normalized=false`) split natively leftmost-longest
+in C++, while any other added token, post-NFC added token, or invalid UTF-8 falls back per document to HF. A missing or failing `g++` build warns
 once and keeps the HF path.
 
 When `multiprocess` uses the `fork` start method, multi-worker maps hand workers the callable through fork memory with
 no pickle payload (`_PickledOnceCallable`, `halo/data/pipeline/coordinated_map.py`). Under `spawn` or `forkserver`, the
 callable is pickled once per map and shared across worker tasks. On a disk-backed `Dataset` with more than one worker
 and every source column removed, `--mode text` cuts byte-balanced contiguous worker shards
-(`coordinated_map(balance_column=...)`) so skewed document lengths do not stall one worker.
+(`coordinated_map(balance_column=...)`) so skewed document lengths do not stall one worker. When the native C++ BPE
+encoder resolves on a non-VLM `--mode text` split without completion masking (`coordinated_native_text_map`),
+`tokenize_dataset` skips the forked worker pool, encodes blocks in-process across up to `--num_proc` threads (capped
+on follower ranks as in the fused path), and streams batches into one deterministically-keyed Arrow cache file under
+`HF_DATASETS_CACHE` so cache reuse and multi-rank loading hold.
 
 The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
 packs whole batches and the artifact holds the same rows at any worker count. Under `--mode text --pack_sequences`

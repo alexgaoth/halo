@@ -111,6 +111,9 @@ def _tokenizer_content_sig(val: Any) -> str | None:
     ``name_or_path`` fallback then misses the cache on every resume leg and reuses it across a same-path content
     change."""
     try:
+        fast_sig = getattr(val, "fast_content_sig", None)
+        if callable(fast_sig):
+            return fast_sig()
         backend = getattr(val, "backend_tokenizer", None)
         if backend is not None:
             serialized = tokenizer_backend_str(backend)
