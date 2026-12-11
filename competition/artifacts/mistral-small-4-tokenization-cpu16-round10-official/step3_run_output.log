@@ -1,8 +1,25 @@
 [compare] scratch root /tmp/track-root-ab (from --root)
 [compare] mistral-small-4-tokenization-cpu16: 10 measured launches and 2 discarded warm-up launches, each a cold tokenization run over the whole sample on 16 pinned CPUs. A launch an earlier run of the same base, head and kit finished is read back.
+/usr/local/lib/python3.12/dist-packages/fla/utils/hardware.py:62: UserWarning: Triton is not supported on current platform, roll back to CPU.
+  _cpu_device_warning()
+{
+ "repo": "HuggingFaceFW/fineweb-edu",
+ "revision": "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9",
+ "file": "sample/10BT/000_00000.parquet",
+ "rows": 100000,
+ "columns": [
+  "id",
+  "text"
+ ],
+ "file_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf",
+ "text_sha256": "387c4828c71b4461d730216b73216f3bd748445a3dada02bd49e5a1d554933c5"
+}
 
-Fetching 11 files:   0%|          | 0/11 [00:00<?, ?it/s]
-Fetching 11 files: 100%|██████████| 11/11 [00:00<00:00, 2340.45it/s]
+Fetching 11 files:   0%|          | 0/11 [00:00<?, ?it/s]Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+
+Fetching 11 files:   9%|▉         | 1/11 [00:00<00:01,  5.80it/s]
+Fetching 11 files:  82%|████████▏ | 9/11 [00:00<00:00, 26.87it/s]
+Fetching 11 files: 100%|██████████| 11/11 [00:01<00:00,  8.39it/s]
 [compare] mistral-small-4-tokenization-cpu16 whole sample head in /tmp/track-root-ab/results/mistral-small-4-tokenization-cpu16/sample/warm-up-head
 [compare] mistral-small-4-tokenization-cpu16 whole sample base in /tmp/track-root-ab/results/mistral-small-4-tokenization-cpu16/sample/warm-up-base
 [compare] mistral-small-4-tokenization-cpu16 whole sample base in /tmp/track-root-ab/results/mistral-small-4-tokenization-cpu16/sample/base-1
@@ -15,9 +32,9 @@ Fetching 11 files: 100%|██████████| 11/11 [00:00<00:00, 2340
 [compare] mistral-small-4-tokenization-cpu16 whole sample base in /tmp/track-root-ab/results/mistral-small-4-tokenization-cpu16/sample/base-4
 [compare] mistral-small-4-tokenization-cpu16 whole sample base in /tmp/track-root-ab/results/mistral-small-4-tokenization-cpu16/sample/base-5
 [compare] mistral-small-4-tokenization-cpu16 whole sample head in /tmp/track-root-ab/results/mistral-small-4-tokenization-cpu16/sample/head-5
-mistral-small-4-tokenization-cpu16: base f08583f65e4b, head 5a48dd43ac1e
+mistral-small-4-tokenization-cpu16: base f08583f65e4b, head 2f977a94ab3b
 CPU only: 16 map workers on CPUs 0-15
 point                   base text-tokens/s  head text-tokens/s  speedup  checks
-whole sample                   4,445,230.5        23,767,655.8    5.347  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
-gain (geometric mean over 1 of 1 points): 5.347 (+434.7%, 1 points outside noise)
+whole sample                   3,980,840.1        51,647,860.7   12.974  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
+gain (geometric mean over 1 of 1 points): 12.974 (+1197.4%, 1 points outside noise)
 [compare] wrote /tmp/track-root-ab/results/mistral-small-4-tokenization-cpu16/result.json
