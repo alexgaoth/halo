@@ -467,7 +467,7 @@ def test_o200k_and_tekken_synthetic_parity_and_fallbacks(pattern: str, ignore_me
     # Second pass exercises the word cache.
     assert enc.encode_batch(fast_texts) == expected
 
-    # Added tokens across both '<' and '[' first bytes trigger per-document fallback and match HF.
+    # Simple normalized=False added tokens (_SPECIAL) encode natively; normalized=True ([INST], [/INST]) fall back.
     enc.reset_stats()
     mixed = [
         "clean fast doc",
@@ -477,7 +477,7 @@ def test_o200k_and_tekken_synthetic_parity_and_fallbacks(pattern: str, ignore_me
         "ends with [/INST]",
     ]
     assert enc.encode_batch(mixed) == _hf_ids(tokenizer, mixed)
-    assert enc.fallback_docs == 3
+    assert enc.fallback_docs == 2
     enc.close()
 
 
@@ -971,7 +971,7 @@ def _assert_batch_and_arrow_parity(
 
 def test_nfc_native_reencode_and_arrow_splice_parity(nfc_parity_tokenizer):
     """NFC-only docs re-encode natively with 0 HF fallbacks across Qwen3 and o200k, including Arrow splice edges."""
-    _, tok = nfc_parity_tokenizer
+    kind, tok = nfc_parity_tokenizer
     enc = try_build(tok)
     assert isinstance(enc, Encoder)
     try:
@@ -980,13 +980,13 @@ def test_nfc_native_reencode_and_arrow_splice_parity(nfc_parity_tokenizer):
         _assert_batch_and_arrow_parity(tok, enc, nfc_edges, expected_hf_fallbacks=0)
         special = _SPECIAL if _SPECIAL in tok.get_vocab() else tok.eos_token
         mixed = [_NFC_CORPUS[0], "clean", f"hf {special} added", _NFC_CORPUS[3], _NFC_CORPUS[1]]
-        _assert_batch_and_arrow_parity(tok, enc, mixed, expected_hf_fallbacks=1)
+        _assert_batch_and_arrow_parity(tok, enc, mixed, expected_hf_fallbacks=1 if kind.startswith("qwen3") else 0)
     finally:
         enc.close()
 
 
 def test_nfc_and_non_nfc_added_tokens_route_to_hf(nfc_parity_tokenizer):
-    """Raw non-NFC and post-NFC added tokens route to HF with original raw text across Qwen3 and o200k."""
+    """Raw non-NFC and post-NFC added tokens match HF; simple non-NFC added tokens stay native without NFC."""
     kind, base_tok = nfc_parity_tokenizer
     tok = copy.deepcopy(base_tok)
     raw_non_nfc, norm_only, norm_hangul, unnorm_nfc = (
@@ -1007,8 +1007,10 @@ def test_nfc_and_non_nfc_added_tokens_route_to_hf(nfc_parity_tokenizer):
     assert isinstance(enc, Encoder)
     try:
         raw_docs = ["clean cafe\u0301 native", f"alpha {raw_non_nfc} beta"]
-        _assert_batch_and_arrow_parity(tok, enc, raw_docs, expected_hf_fallbacks=1)
+        _assert_batch_and_arrow_parity(tok, enc, raw_docs, expected_hf_fallbacks=1 if kind.startswith("qwen3") else 0)
         assert tok.convert_tokens_to_ids(raw_non_nfc) in enc.encode_batch(raw_docs)[1]
+        norm_docs = ["clean native", f"alpha {norm_only} beta"]
+        _assert_batch_and_arrow_parity(tok, enc, norm_docs, expected_hf_fallbacks=1)
 
         if kind.startswith("qwen3"):
             post_nfc = ["alpha <norm_e\u0301> beta", "gamma <hangul_\u1100\u1161\u11a8> delta"]
@@ -1102,7 +1104,7 @@ def test_cpp_json_builder_encode_equivalence_synthetic_and_nfc_added():
             ]
             enc.reset_stats()
             assert enc.encode_batch(added_docs) == expected_added, label
-            assert enc.fallback_docs == len(added_docs), label
+            assert enc.fallback_docs == (len(added_docs) if use_nfc else 1), label
         finally:
             enc.close()
 
@@ -1135,7 +1137,7 @@ def test_cpp_json_builder_encode_equivalence_cached_real_tokenizers(repo):
             exp_sp = [e.ids for e in tok.backend_tokenizer.encode_batch_fast(special_docs, add_special_tokens=False)]
             enc.reset_stats()
             assert enc.encode_batch(special_docs) == exp_sp
-            assert enc.fallback_docs == 1
+            assert enc.fallback_docs == (1 if repo.startswith("Qwen/") else 0)
     finally:
         enc.close()
 
@@ -1835,6 +1837,75 @@ def test_pending_build_abort_kills_process_group_orphans(tmp_path, monkeypatch, 
         for cpid in child_pids:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(cpid, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("pattern", [O200K_PATTERN, TEKKEN_PATTERN])
+def test_native_added_token_splitting_edges_and_flag_fallbacks(pattern: str):
+    """Simple normalized=False added tokens split natively leftmost-longest with truncation parity;
+    unimplemented flags (lstrip, rstrip, single_word, normalized=True) fall back cleanly to HF."""
+    tok = _make_qwen2_tokenizer(use_nfc=False, pattern=pattern, with_added_tokens=True)
+    tok.add_tokens(
+        [
+            AddedToken("[INST", normalized=False),
+            AddedToken("[INST]", normalized=False),
+            AddedToken("[INST]]", normalized=False),
+            AddedToken("[/INST]", normalized=False),
+            AddedToken("<|end|>", normalized=False),
+            AddedToken("[[", normalized=False),
+        ]
+    )
+    enc = try_build(tok)
+    assert isinstance(enc, Encoder)
+    try:
+        edge_docs = [
+            "[INST]",
+            "[INST]]",
+            "[INST",
+            "[INST][INST]][/INST]<|end|>",
+            "prefix [INST]] middle [INST] tail [INST",
+            "[[INST]] and [[[INST]",
+            "a[INST]b",
+            " [INST] ",
+            "[INST] ",
+            " [INST]",
+            "hello world [INST] foo bar [/INST] baz 12345",
+        ]
+        _assert_batch_and_arrow_parity(tok, enc, edge_docs, expected_hf_fallbacks=0)
+
+        for max_len in (1, 2, 3, 4, 6):
+            enc.reset_stats()
+            expected_trunc = [ids[:max_len] for ids in _hf_ids(tok, edge_docs)]
+            tbl = enc.encode_arrow_batch(
+                pa.array(edge_docs, type=pa.string()),
+                truncate=True,
+                cap=max_len,
+                add_eos=False,
+                eos_id=None,
+                include_attention_mask=True,
+            )
+            assert tbl.column("input_ids").to_pylist() == expected_trunc
+            assert enc.fallback_docs == 0
+    finally:
+        enc.close()
+
+    for flag_kw in (
+        {"lstrip": True, "normalized": False},
+        {"rstrip": True, "normalized": False},
+        {"single_word": True, "normalized": False},
+        {"normalized": True},
+    ):
+        flag_tok = _make_qwen2_tokenizer(use_nfc=False, pattern=pattern, with_added_tokens=True)
+        flag_tok.add_tokens([AddedToken("<FLAG_TOK>", **flag_kw)])
+        flag_enc = try_build(flag_tok)
+        assert isinstance(flag_enc, Encoder)
+        try:
+            docs = ["clean text", "prefix <FLAG_TOK> suffix"]
+            _assert_batch_and_arrow_parity(flag_tok, flag_enc, docs, expected_hf_fallbacks=1)
+            if flag_kw.get("lstrip"):
+                simple_docs = ["clean text", f"prefix {_SPECIAL} suffix"]
+                _assert_batch_and_arrow_parity(flag_tok, flag_enc, simple_docs, expected_hf_fallbacks=1)
+        finally:
+            flag_enc.close()
 
 
 if __name__ == "__main__":

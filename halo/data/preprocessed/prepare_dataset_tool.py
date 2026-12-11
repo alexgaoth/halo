@@ -25,6 +25,7 @@ from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTok
 
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.bpe.encoder import resolve_cached_encoder_key, warm_native_bpe_build
+from halo.data.bpe.lazy_tokenizer import find_lazy_tokenizer
 from halo.data.bpe.parquet import load_native_parquet_table
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
@@ -109,8 +110,30 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
-    apply_tokenizer_overrides(tokenizer, config)
+
+    def _load_hf() -> PreTrainedTokenizer:
+        loaded = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
+        apply_tokenizer_overrides(loaded, config)
+        return loaded
+
+    tokenizer = None
+    if (
+        config.mode == "text"
+        and not config.is_vlm
+        and not config.train_on_completions_only
+        and config.tokenizer_backend != "gigatoken"
+    ):
+        tokenizer = find_lazy_tokenizer(
+            config.model_name_or_path,
+            eos_token=config.eos_token,
+            pad_token=config.pad_token,
+            bos_token=config.bos_token,
+            chat_template=config.chat_template,
+            trust_remote_code=config.trust_remote_code,
+            hf_loader=_load_hf,
+        )
+    if tokenizer is None:
+        tokenizer = _load_hf()
 
     logger.info(f"Tokenizer vocab size: {tokenizer_length(tokenizer)}")
     logger.info(f"Pad token: {tokenizer.pad_token}")

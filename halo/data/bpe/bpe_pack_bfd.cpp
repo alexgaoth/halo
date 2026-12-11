@@ -248,13 +248,16 @@ bool BpeTables::init(
     const int32_t* astral_ids,
     uint8_t char_sp_split_flag,
     uint32_t num_unsafe_left,
-    const uint32_t* unsafe_left_cps
+    const uint32_t* unsafe_left_cps,
+    const int32_t* added_ids,
+    uint8_t has_lstrip_added_flag
 ) {
     if (mode > SCANNER_CHAR_SP) return false;
     if (num_merges > (1u << 28) || num_vocab > (1u << 28)) return false;
     scanner_mode = mode;
     has_nfc = nfc_flag != 0u;
     ignore_merges = ignore_merges_flag != 0u;
+    has_lstrip_added = has_lstrip_added_flag != 0u;
     std::memcpy(byte_token_ids, byte_ids, sizeof(byte_token_ids));
 
     uint32_t bits = 4;
@@ -363,12 +366,12 @@ bool BpeTables::init(
             char_sp_split_enabled = true;
         }
     }
-    if (!build_added_trie(num_added, added_data, added_offsets)) return false;
+    if (!build_added_trie(num_added, added_data, added_offsets, added_ids)) return false;
     return true;
 }
 
 bool BpeTables::build_added_trie(
-    uint32_t num_added, const uint8_t* added_data, const uint32_t* added_offsets
+    uint32_t num_added, const uint8_t* added_data, const uint32_t* added_offsets, const int32_t* added_ids
 ) {
     for (int i = 0; i < 256; ++i) root_next[i] = -1;
     has_added = false;
@@ -383,9 +386,9 @@ bool BpeTables::build_added_trie(
         uint32_t sibling;
     };
     Buf<uint32_t> head_edge;
-    Buf<uint8_t> is_term;
+    Buf<int32_t> term_id;
     Buf<RawEdge> raw_edges;
-    if (!head_edge.push_back(UINT32_MAX) || !is_term.push_back(0u)) return false;
+    if (!head_edge.push_back(UINT32_MAX) || !term_id.push_back(kTrieNonTerminal)) return false;
 
     for (uint32_t i = 0; i < num_added; ++i) {
         uint32_t start = added_offsets[i];
@@ -407,11 +410,16 @@ bool BpeTables::build_added_trie(
                 uint32_t eidx = (uint32_t)raw_edges.len;
                 if (!raw_edges.push_back(RawEdge{ch, nxt, head_edge.data[cur]})) return false;
                 head_edge.data[cur] = eidx;
-                if (!head_edge.push_back(UINT32_MAX) || !is_term.push_back(0u)) return false;
+                if (!head_edge.push_back(UINT32_MAX) || !term_id.push_back(kTrieNonTerminal)) return false;
             }
             cur = nxt;
         }
-        is_term.data[cur] = 1u;
+        int32_t tid = added_ids ? added_ids[i] : kTrieFallback;
+        if (term_id.data[cur] == kTrieNonTerminal) {
+            term_id.data[cur] = tid;
+        } else if (term_id.data[cur] != tid) {
+            term_id.data[cur] = kTrieFallback;
+        }
     }
     if (!has_added) return true;
 
@@ -425,7 +433,7 @@ bool BpeTables::build_added_trie(
             }
             ++cnt;
         }
-        trie_nodes.data[i] = TrieNode{start_e, cnt, is_term.data[i]};
+        trie_nodes.data[i] = TrieNode{start_e, cnt, term_id.data[i]};
     }
 
     const TrieNode& root = trie_nodes.data[0];

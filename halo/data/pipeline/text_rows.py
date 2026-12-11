@@ -13,6 +13,7 @@ from halo.data.bpe.encoder import (
     resolve_cached_encoder_key,
     supports_fast_batch_encode,
 )
+from halo.data.bpe.lazy_tokenizer import LazyFastTokenizer
 from halo.data.chat_render import (
     render_chat_template,
     render_conversation,
@@ -204,7 +205,7 @@ def build_text_row_processor(
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = max(0, max_length - 1) if add_eos else max(0, max_length)
     fast_batch_encode = supports_fast_batch_encode(tokenizer)
-    batch_encode = isinstance(tokenizer, PreTrainedTokenizerBase)
+    batch_encode = isinstance(tokenizer, (PreTrainedTokenizerBase, LazyFastTokenizer))
     # Build and probe once in the parent; the closure captures only the string key so map caching stays clean.
     native_encoder_key = resolve_cached_encoder_key(tokenizer)
     resized = False

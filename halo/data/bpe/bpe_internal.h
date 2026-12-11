@@ -355,10 +355,13 @@ struct TrieEdge {
     uint32_t next_node;
 };
 
+constexpr int32_t kTrieNonTerminal = -2;
+constexpr int32_t kTrieFallback = -1;
+
 struct TrieNode {
     uint32_t edge_start;
     uint32_t edge_count;
-    uint8_t terminal;
+    int32_t token_id;
 };
 
 struct HeapItem {
@@ -395,6 +398,7 @@ struct BpeTables {
     Buf<uint8_t> vocab_keys;
 
     bool has_added = false;
+    bool has_lstrip_added = false;
     uint32_t distinct_first_bytes = 0;
     uint8_t first_bytes[kMaxMemchrFirstBytes];
     int32_t root_next[256];
@@ -425,54 +429,84 @@ struct BpeTables {
         const int32_t* astral_ids = nullptr,
         uint8_t char_sp_split_flag = 0u,
         uint32_t num_unsafe_left = 0u,
-        const uint32_t* unsafe_left_cps = nullptr
+        const uint32_t* unsafe_left_cps = nullptr,
+        const int32_t* added_ids = nullptr,
+        uint8_t has_lstrip_added_flag = 0u
     );
-    bool build_added_trie(uint32_t num_added, const uint8_t* added_data, const uint32_t* added_offsets);
+    bool build_added_trie(
+        uint32_t num_added, const uint8_t* added_data, const uint32_t* added_offsets, const int32_t* added_ids = nullptr
+    );
 
-    inline bool match_trie_from(uint32_t node, const uint8_t* p, const uint8_t* end) const {
+    inline bool match_trie_longest(
+        uint32_t node, const uint8_t* p, const uint8_t* end, const uint8_t*& match_end, int32_t& match_id
+    ) const {
+        bool matched = false;
         while (true) {
             const TrieNode& n = trie_nodes.data[node];
-            if (n.terminal) return true;
-            if (p >= end) return false;
+            if (n.token_id != kTrieNonTerminal) {
+                matched = true;
+                match_end = p;
+                match_id = n.token_id;
+            }
+            if (p >= end) return matched;
             uint8_t ch = *p++;
             uint32_t next_node = UINT32_MAX;
             for (uint32_t i = 0; i < n.edge_count; ++i) {
                 const TrieEdge& e = trie_edges.data[n.edge_start + i];
-                if (e.ch == ch) {
-                    next_node = e.next_node;
-                    break;
-                }
+                if (e.ch == ch) { next_node = e.next_node; break; }
             }
-            if (next_node == UINT32_MAX) return false;
+            if (next_node == UINT32_MAX) return matched;
             node = next_node;
         }
     }
 
-    inline bool contains_added_token(const uint8_t* data, uint32_t len) const {
-        if (!has_added || len == 0) return false;
-        const uint8_t* end = data + len;
+    inline bool find_next_added_token(
+        const uint8_t* data, uint32_t start, uint32_t len, uint32_t& m_start, uint32_t& m_end, int32_t& m_id
+    ) const {
+        if (!has_added || start >= len) return false;
+        const uint8_t* full_end = data + len;
         if (distinct_first_bytes <= kMaxMemchrFirstBytes) {
+            uint32_t best_start = len, best_end = len;
+            int32_t best_id = kTrieFallback;
             for (uint32_t f = 0; f < distinct_first_bytes; ++f) {
                 uint8_t fb = first_bytes[f];
                 uint32_t first_node = (uint32_t)root_next[fb];
-                const uint8_t* p = data;
-                while (p < end) {
-                    const uint8_t* hit =
-                        static_cast<const uint8_t*>(std::memchr(p, fb, (size_t)(end - p)));
+                const uint8_t* p = data + start;
+                const uint8_t* search_end = data + best_start;
+                while (p < search_end) {
+                    const uint8_t* hit = static_cast<const uint8_t*>(std::memchr(p, fb, (size_t)(search_end - p)));
                     if (!hit) break;
-                    if (match_trie_from(first_node, hit + 1, end)) return true;
+                    const uint8_t* mend = nullptr;
+                    int32_t mid = kTrieFallback;
+                    if (match_trie_longest(first_node, hit + 1, full_end, mend, mid)) {
+                        best_start = (uint32_t)(hit - data);
+                        best_end = (uint32_t)(mend - data);
+                        best_id = mid;
+                        break;
+                    }
                     p = hit + 1;
                 }
             }
-            return false;
+            if (best_start >= len) return false;
+            m_start = best_start; m_end = best_end; m_id = best_id;
+            return true;
         }
-        for (uint32_t i = 0; i < len; ++i) {
+        for (uint32_t i = start; i < len; ++i) {
             int32_t node = root_next[data[i]];
-            if (__builtin_expect(node >= 0, 0)) {
-                if (match_trie_from((uint32_t)node, data + i + 1u, end)) return true;
+            const uint8_t* mend = nullptr;
+            int32_t mid = kTrieFallback;
+            if (__builtin_expect(node >= 0, 0) && match_trie_longest((uint32_t)node, data + i + 1u, full_end, mend, mid)) {
+                m_start = i; m_end = (uint32_t)(mend - data); m_id = mid;
+                return true;
             }
         }
         return false;
+    }
+
+    inline bool contains_added_token(const uint8_t* data, uint32_t len) const {
+        uint32_t ms = 0u, me = 0u;
+        int32_t mid = kTrieFallback;
+        return find_next_added_token(data, 0u, len, ms, me, mid);
     }
 };
 
@@ -515,30 +549,56 @@ static inline uint8_t encode_doc_with_scanner(
     ScanNextFn scan_next
 ) {
     if (len == 0u) return 0u;
-    if (enc.tables->contains_added_token(data, len)) return FALLBACK_HF;
+    const BpeTables* t = enc.tables;
+    if (__builtin_expect(t->has_lstrip_added, 0) && t->contains_added_token(data, len)) return FALLBACK_HF;
 
     uint8_t scan_reason = check_nfc ? FALLBACK_NFC : FALLBACK_HF;
     size_t doc_start = sink.current_len();
-    uint32_t pos = 0;
-    while (pos < len) {
+    uint32_t seg_start = 0u;
+    while (seg_start < len) {
+        uint32_t match_start = len;
+        uint32_t match_end = len;
+        int32_t match_id = kTrieFallback;
+        bool found = t->find_next_added_token(data, seg_start, len, match_start, match_end, match_id);
+        if (found && (match_id < 0 || check_nfc)) {
+            sink.rewind(doc_start);
+            return FALLBACK_HF;
+        }
+        uint32_t pos = seg_start;
+        while (pos < match_start) {
+            if (__builtin_expect(truncate && sink.len >= sink.doc_limit, 0)) {
+                if (!validate_remaining_tail(data, pos, len, check_nfc)) {
+                    sink.rewind(doc_start);
+                    return scan_reason;
+                }
+                return 0u;
+            }
+            uint32_t piece_end = 0;
+            if (!scan_next(data, pos, match_start, piece_end, check_nfc)) {
+                sink.rewind(doc_start);
+                return scan_reason;
+            }
+            enc.encode_piece(data + pos, piece_end - pos, sink);
+            if (__builtin_expect(enc.oom, 0)) {
+                sink.rewind(doc_start);
+                return FALLBACK_HF;
+            }
+            pos = piece_end;
+        }
+        if (!found) break;
+        if (!sink.push_back(match_id)) {
+            enc.oom = true;
+            sink.rewind(doc_start);
+            return FALLBACK_HF;
+        }
+        seg_start = match_end;
         if (__builtin_expect(truncate && sink.len >= sink.doc_limit, 0)) {
-            if (!validate_remaining_tail(data, pos, len, check_nfc)) {
+            if (!validate_remaining_tail(data, seg_start, len, check_nfc)) {
                 sink.rewind(doc_start);
                 return scan_reason;
             }
             return 0u;
         }
-        uint32_t piece_end = 0;
-        if (!scan_next(data, pos, len, piece_end, check_nfc)) {
-            sink.rewind(doc_start);
-            return scan_reason;
-        }
-        enc.encode_piece(data + pos, piece_end - pos, sink);
-        if (__builtin_expect(enc.oom, 0)) {
-            sink.rewind(doc_start);
-            return FALLBACK_HF;
-        }
-        pos = piece_end;
     }
     return 0u;
 }
@@ -597,7 +657,9 @@ BpeEncoder* create_encoder_from_tables(
     const int32_t* astral_ids = nullptr,
     uint8_t char_sp_split_flag = 0u,
     uint32_t num_unsafe_left = 0u,
-    const uint32_t* unsafe_left_cps = nullptr
+    const uint32_t* unsafe_left_cps = nullptr,
+    const int32_t* added_ids = nullptr,
+    uint8_t has_lstrip_added_flag = 0u
 );
 
 int scan_debug_qwen2(const uint8_t* data, uint32_t len, const uint32_t** out_offsets, uint32_t* out_num, uint8_t* out_fb, bool has_nfc);

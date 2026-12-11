@@ -18,13 +18,13 @@ import subprocess
 import tempfile
 import threading
 import time
-import unicodedata
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pyarrow as pa
+from tokenizers import normalizers as hf_normalizers
 from transformers import PreTrainedTokenizerBase, PreTrainedTokenizerFast
 
 from halo.data.tokenizer_memo import tokenizer_backend_utf8_and_sha256
@@ -51,6 +51,10 @@ TEKKEN_PATTERN = (
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|"
     r"\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
+
+# Exact Rust NFC normalizer matching ``tokenizers`` without materializing a lazy ``AutoTokenizer``.
+_NFC_NORMALIZER = hf_normalizers.NFC()
+_SELF_PROBE_TEXTS: tuple[str, ...] = ("Hello, world! 12345", "a\tb\n  c", "caf\u00e9 \u65e5\u672c\u8a9e \U0001f680")
 
 _BASE_COMPILE_FLAGS: tuple[str, ...] = (
     "-std=c++17",
@@ -596,8 +600,10 @@ def load_shared_library(cache_dir: Path | None = None) -> ctypes.CDLL:
     return lib
 
 
-def _unpack_json_meta(meta: bytes) -> tuple[bool, list[str], list[str]]:
-    """Decode the metadata buffer returned by ``halo_bpe_create_from_json``."""
+def _unpack_json_meta_full(
+    meta: bytes,
+) -> tuple[bool, list[str], list[str], int, int, list[tuple[int, str]]]:
+    """Decode the full metadata buffer returned by ``halo_bpe_create_from_json``."""
     has_nfc_u32, num_probes = struct.unpack_from("<II", meta, 0)
     pos = 8
     probes: list[str] = []
@@ -614,14 +620,28 @@ def _unpack_json_meta(meta: bytes) -> tuple[bool, list[str], list[str]]:
         pos += 4
         nfc_cands.append(meta[pos : pos + slen].decode("utf-8"))
         pos += slen
-    return bool(has_nfc_u32), probes, nfc_cands
+    vocab_count, extra_added, num_simple = struct.unpack_from("<III", meta, pos)
+    pos += 12
+    simple_probes: list[tuple[int, str]] = []
+    for _ in range(num_simple):
+        tid, slen = struct.unpack_from("<iI", meta, pos)
+        pos += 8
+        simple_probes.append((tid, meta[pos : pos + slen].decode("utf-8")))
+        pos += slen
+    return bool(has_nfc_u32), probes, nfc_cands, vocab_count, extra_added, simple_probes
+
+
+def _unpack_json_meta(meta: bytes) -> tuple[bool, list[str], list[str]]:
+    """Decode the core ``(has_nfc, probes, nfc_cands)`` metadata returned by ``halo_bpe_create_from_json``."""
+    has_nfc, probes, nfc_cands, _, _, _ = _unpack_json_meta_full(meta)
+    return has_nfc, probes, nfc_cands
 
 
 def _apply_nfc_added_patterns(lib: ctypes.CDLL, handle: int, nfc_cands: list[str]) -> None:
     """Add NFC-normalized variants of non-ASCII ``normalized: true`` added tokens to the C++ trie."""
     extra_bytes: list[bytes] = []
     for content in nfc_cands:
-        nfc_content = unicodedata.normalize("NFC", content)
+        nfc_content = _NFC_NORMALIZER.normalize_str(content)
         if nfc_content and nfc_content != content:
             extra_bytes.append(nfc_content.encode("utf-8"))
     if not extra_bytes:
@@ -772,13 +792,26 @@ def pack_bfd_table(
 class Encoder:
     """Native byte-level BPE encoder with shared read-only tables, per-thread worker state, and HF fallback."""
 
-    def __init__(self, backend_tokenizer: Any, lib: ctypes.CDLL, handle: int) -> None:
+    def __init__(
+        self,
+        backend_tokenizer: Any,
+        lib: ctypes.CDLL,
+        handle: int,
+        *,
+        backend_getter: Callable[[], Any] | None = None,
+    ) -> None:
         self._backend = backend_tokenizer
+        self._backend_getter = backend_getter
         self._lib = lib
         self._handle: int | None = handle
         self._fallback_lock = threading.Lock()
         self.total_docs = 0
         self.fallback_docs = 0
+
+    def _resolve_backend(self) -> Any:
+        if self._backend is None and self._backend_getter is not None:
+            self._backend = self._backend_getter()
+        return self._backend
 
     def encode_batch(self, texts: list[str]) -> list[list[int]]:
         """Encode ``texts`` matching ``backend_tokenizer.encode_batch_fast(texts, add_special_tokens=False)``."""
@@ -1065,9 +1098,8 @@ class Encoder:
         empty = np.empty(0, dtype=np.int32)
         resolved: list[np.ndarray] = [empty] * len(fb_texts)
         if nfc_positions:
-            with self._fallback_lock:
-                normalize_str = self._backend.normalizer.normalize_str
-                norm_texts = [normalize_str(fb_texts[k]) for k in nfc_positions]
+            normalize_str = _NFC_NORMALIZER.normalize_str
+            norm_texts = [normalize_str(fb_texts[k]) for k in nfc_positions]
             norm_ids, norm_offsets, norm_fb_flags, _ = self._encode_native_batch(
                 norm_texts, check_nfc=False, handle=handle
             )
@@ -1081,7 +1113,8 @@ class Encoder:
         if hf_positions:
             hf_texts = [fb_texts[k] for k in hf_positions]
             with self._fallback_lock:
-                hf_encodings = self._backend.encode_batch_fast(hf_texts, add_special_tokens=False)
+                backend = self._resolve_backend()
+                hf_encodings = backend.encode_batch_fast(hf_texts, add_special_tokens=False)
                 self.fallback_docs += len(hf_positions)
             for k, enc in zip(hf_positions, hf_encodings, strict=True):
                 resolved[k] = np.asarray(enc.ids, dtype=np.int32)
@@ -1162,8 +1195,54 @@ def _verify_parity_probe(encoder: Encoder, backend_tokenizer: Any, probes: list[
     encoder.reset_stats()
 
 
+def _is_lazy_tokenizer(tokenizer: Any) -> bool:
+    return callable(getattr(tokenizer, "native_json_key_and_bytes", None))
+
+
+def _verify_lazy_self_probe(
+    encoder: Encoder,
+    tokenizer: Any,
+    vocab_count: int,
+    extra_added: int,
+    simple_probes: list[tuple[int, str]],
+    name: str,
+) -> None:
+    """HF-free self-probe verifying C++ table sizes, ASCII/UTF-8 encoding, and native added/special token IDs."""
+    total_len = vocab_count + extra_added
+    if tokenizer.vocab_size != vocab_count or len(tokenizer) != total_len:
+        raise ValueError(
+            f"Native BPE self-probe vocab size mismatch ({name}): proxy=({tokenizer.vocab_size}, {len(tokenizer)}), "
+            f"native=({vocab_count}, {total_len})."
+        )
+    text_ids = encoder.encode_batch(list(_SELF_PROBE_TEXTS))
+    if encoder.fallback_docs != 0 or any(
+        not ids or any(tid < 0 or tid >= total_len for tid in ids) for ids in text_ids
+    ):
+        raise ValueError(f"Native BPE self-probe failed on base text ({name}): fallbacks={encoder.fallback_docs}.")
+    expected_pairs = [(tok, tid) for tid, tok in simple_probes]
+    simple_specials = getattr(tokenizer, "simple_special_tokens", frozenset())
+    for tok, tid in (
+        (tokenizer.eos_token, tokenizer.eos_token_id),
+        (tokenizer.pad_token, tokenizer.pad_token_id),
+        (tokenizer.bos_token, tokenizer.bos_token_id),
+    ):
+        if tok is not None and tid is not None:
+            if tid < 0 or tid >= total_len:
+                raise ValueError(f"Native BPE self-probe special token {tok!r} id {tid} out of range ({name}).")
+            if tok in simple_specials:
+                expected_pairs.append((tok, tid))
+    if expected_pairs:
+        deduped = list(dict.fromkeys(expected_pairs))
+        got_ids = encoder.encode_batch([tok for tok, _ in deduped])
+        if encoder.fallback_docs != 0 or any(got != [exp] for (_, exp), got in zip(deduped, got_ids, strict=True)):
+            raise ValueError(f"Native BPE self-probe failed on added/special tokens ({name}).")
+    encoder.reset_stats()
+
+
 def supports_fast_batch_encode(tokenizer: Any) -> bool:
     """True when ``tokenizer`` routes plain batch calls straight to Rust ``encode_batch_fast`` without changing ids."""
+    if _is_lazy_tokenizer(tokenizer):
+        return True
     if not isinstance(tokenizer, PreTrainedTokenizerFast):
         return False
     cls = type(tokenizer)
@@ -1184,6 +1263,8 @@ def supports_fast_batch_encode(tokenizer: Any) -> bool:
 
 def _resolve_tokenizer_key(tokenizer: Any) -> tuple[str, bytes] | None:
     """Return ``(sha256_key, serialized_utf8)`` for an eligible fast tokenizer, or None."""
+    if _is_lazy_tokenizer(tokenizer):
+        return tokenizer.native_json_key_and_bytes()
     if not supports_fast_batch_encode(tokenizer):
         logger.debug(
             "Native BPE encoder unsupported for tokenizer: ineligible for fast batch encode (%s)",
@@ -1232,18 +1313,27 @@ def _build_verified_encoder(
         lib.halo_bpe_free(meta_ptr)
 
     try:
-        has_nfc, probe_tokens, nfc_cands = _unpack_json_meta(meta_bytes)
+        has_nfc, probe_tokens, nfc_cands, vocab_count, extra_added, simple_probes = _unpack_json_meta_full(meta_bytes)
         if has_nfc and nfc_cands:
             _apply_nfc_added_patterns(lib, handle, nfc_cands)
     except BaseException:
         lib.halo_bpe_destroy(handle)
         raise
 
+    name = getattr(tokenizer, "name_or_path", type(tokenizer).__name__)
+    if _is_lazy_tokenizer(tokenizer):
+        encoder = Encoder(None, lib, handle, backend_getter=lambda: tokenizer.backend_tokenizer)
+        try:
+            _verify_lazy_self_probe(encoder, tokenizer, vocab_count, extra_added, simple_probes, name)
+        except BaseException:
+            encoder.close()
+            raise
+        return encoder
+
     backend = tokenizer.backend_tokenizer
     encoder = Encoder(backend, lib, handle)
     try:
         probes = _build_probe_texts(probe_tokens)
-        name = getattr(tokenizer, "name_or_path", type(tokenizer).__name__)
         _verify_parity_probe(encoder, backend, probes, name)
     except BaseException:
         encoder.close()

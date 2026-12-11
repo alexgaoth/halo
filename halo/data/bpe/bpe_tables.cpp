@@ -63,7 +63,7 @@ bool collect_added_patterns(const BpeTables& t, Buf<uint8_t>& out_data, Buf<uint
     while (stack.len > 0u) {
         Frame& fr = stack.data[stack.len - 1u];
         const TrieNode& n = t.trie_nodes.data[fr.node];
-        if (fr.edge_idx == 0u && n.terminal && path.len > 0u) {
+        if (fr.edge_idx == 0u && n.token_id != kTrieNonTerminal && path.len > 0u) {
             if (!out_data.append(path.data, path.len)) return false;
             if (!out_offsets.push_back((uint32_t)out_data.len)) return false;
         }
@@ -136,7 +136,9 @@ BpeEncoder* create_encoder_from_tables(
     const int32_t* astral_ids,
     uint8_t char_sp_split_flag,
     uint32_t num_unsafe_left,
-    const uint32_t* unsafe_left_cps
+    const uint32_t* unsafe_left_cps,
+    const int32_t* added_ids,
+    uint8_t has_lstrip_added_flag
 ) {
     if (!byte_token_ids) return nullptr;
     BpeTables* tables = static_cast<BpeTables*>(std::calloc(1, sizeof(BpeTables)));
@@ -164,7 +166,9 @@ BpeEncoder* create_encoder_from_tables(
             astral_ids,
             char_sp_split_flag,
             num_unsafe_left,
-            unsafe_left_cps
+            unsafe_left_cps,
+            added_ids,
+            has_lstrip_added_flag
         )) {
         tables->~BpeTables();
         std::free(tables);
@@ -548,15 +552,24 @@ static bool parse_added_tokens(
     Buf<uint8_t>& cat,
     Buf<uint8_t>& added_raw,
     Buf<uint32_t>& added_offsets,
-    Buf<uint8_t>& added_norm
+    Buf<uint8_t>& added_norm,
+    Buf<int32_t>& added_ids,
+    bool& has_lstrip_added
 ) {
     added_raw.clear();
     added_offsets.clear();
     added_norm.clear();
+    added_ids.clear();
+    has_lstrip_added = false;
     if (!added_offsets.push_back(0u)) return jp.fail("allocation failed");
     if (jp.consume_null()) return true;
     return jp.parse_array("added_tokens is not a list", [&]() -> bool {
         bool saw_content = false;
+        bool saw_id = false;
+        int32_t tid = kTrieFallback;
+        bool lstrip = false;
+        bool rstrip = false;
+        bool single_word = false;
         uint8_t norm = 2u;
         cat.clear();
         auto on_field = [&](const uint8_t* key, uint32_t klen) -> bool {
@@ -568,6 +581,16 @@ static bool parse_added_tokens(
                 saw_content = vlen > 0u;
                 return true;
             }
+            if (str_eq(key, klen, "id")) {
+                if (!jp.read_nonneg_int32(tid)) {
+                    return jp.has_err ? false : jp.fail("malformed added_tokens entry");
+                }
+                saw_id = true;
+                return true;
+            }
+            if (str_eq(key, klen, "lstrip")) return jp.read_bool(lstrip) || jp.fail("malformed added_tokens entry");
+            if (str_eq(key, klen, "rstrip")) return jp.read_bool(rstrip) || jp.fail("malformed added_tokens entry");
+            if (str_eq(key, klen, "single_word")) return jp.read_bool(single_word) || jp.fail("malformed added_tokens entry");
             if (str_eq(key, klen, "normalized")) {
                 bool b = false;
                 if (jp.read_bool(b)) {
@@ -583,9 +606,11 @@ static bool parse_added_tokens(
         };
         if (!jp.parse_object(tmp, "malformed added_tokens entry", on_field)) return false;
         if (!saw_content) return jp.fail("malformed added_tokens entry");
+        if (lstrip) has_lstrip_added = true;
+        int32_t native_id = (saw_id && !lstrip && !rstrip && !single_word && norm == 0u) ? tid : kTrieFallback;
         if (added_raw.len + cat.len > 0xFFFFFFFFull) return jp.fail("added_tokens payload exceeds uint32");
-        if (!added_raw.append(cat.data, cat.len) ||
-            !added_offsets.push_back((uint32_t)added_raw.len) || !added_norm.push_back(norm)) {
+        if (!added_raw.append(cat.data, cat.len) || !added_offsets.push_back((uint32_t)added_raw.len) ||
+            !added_norm.push_back(norm) || !added_ids.push_back(native_id)) {
             return jp.fail("allocation failed");
         }
         return true;
@@ -711,9 +736,12 @@ static inline bool append_pod(Buf<uint8_t>& buf, const T& val) {
 
 static bool pack_meta_buf(
     bool has_nfc,
+    uint32_t vocab_count,
+    uint32_t extra_added,
     const Buf<uint8_t>& added_raw,
     const Buf<uint32_t>& added_offsets,
     const Buf<uint8_t>& added_norm,
+    const int32_t* native_added_ids,
     Buf<uint8_t>& out
 ) {
     uint32_t nfc_u32 = has_nfc ? 1u : 0u;
@@ -741,12 +769,30 @@ static bool pack_meta_buf(
         }
         std::memcpy(out.data + nfc_count_off, &num_nfc_cands, sizeof(num_nfc_cands));
     }
+    if (!append_pod(out, vocab_count) || !append_pod(out, extra_added)) return false;
+    size_t simple_count_off = out.len;
+    uint32_t num_simple = 0u;
+    if (!append_pod(out, num_simple)) return false;
+    if (native_added_ids) {
+        for (size_t i = 0; i < n_added && num_simple < kMaxSpecialProbes; ++i) {
+            if (native_added_ids[i] < 0) continue;
+            uint32_t off = added_offsets.data[i];
+            uint32_t len = added_offsets.data[i + 1u] - off;
+            ++num_simple;
+            if (!append_pod(out, native_added_ids[i]) || !append_pod(out, len) ||
+                !out.append(added_raw.data + off, len)) {
+                return false;
+            }
+        }
+        std::memcpy(out.data + simple_count_off, &num_simple, sizeof(num_simple));
+    }
     return out.len <= UINT32_MAX;
 }
 
 static bool build_from_json(JsonParser& jp, BpeEncoder*& out_enc, Buf<uint8_t>& meta_buf) {
     Buf<uint8_t> tmp, cat, added_raw, added_norm;
     Buf<uint32_t> added_offsets;
+    Buf<int32_t> added_ids;
     if (!added_offsets.push_back(0u)) return jp.fail("allocation failed");
     VocabStrMap vmap;
     Buf<int32_t> merge_left, merge_right, merge_out;
@@ -755,6 +801,7 @@ static bool build_from_json(JsonParser& jp, BpeEncoder*& out_enc, Buf<uint8_t>& 
     bool ignore_merges = false;
     bool byte_fallback = false;
     bool has_unk_token = false;
+    bool has_lstrip_added = false;
     bool saw_pretok = false;
     bool saw_model = false;
     uint32_t scanner_mode = 0u;
@@ -779,7 +826,7 @@ static bool build_from_json(JsonParser& jp, BpeEncoder*& out_enc, Buf<uint8_t>& 
             return true;
         }
         if (str_eq(key, klen, "added_tokens")) {
-            return parse_added_tokens(jp, tmp, cat, added_raw, added_offsets, added_norm);
+            return parse_added_tokens(jp, tmp, cat, added_raw, added_offsets, added_norm, added_ids, has_lstrip_added);
         }
         return jp.skip_value();
     };
@@ -791,6 +838,13 @@ static bool build_from_json(JsonParser& jp, BpeEncoder*& out_enc, Buf<uint8_t>& 
     if (!saw_model) return jp.fail("model is not BPE");
     if (merge_left.len > UINT32_MAX || added_norm.len > UINT32_MAX) {
         return jp.fail("table size exceeds uint32");
+    }
+
+    uint32_t extra_added = 0u;
+    for (size_t i = 0; i < added_norm.len; ++i) {
+        uint32_t off = added_offsets.data[i];
+        int32_t dummy = 0;
+        if (!vmap.find(added_raw.data + off, added_offsets.data[i + 1u] - off, dummy)) ++extra_added;
     }
 
     int32_t byte_ids[256];
@@ -816,7 +870,7 @@ static bool build_from_json(JsonParser& jp, BpeEncoder*& out_enc, Buf<uint8_t>& 
         // Normalizer maps every ASCII space to U+2581; bake it into the BMP lookup table.
         bmp_ids.data[' '] = bmp_ids.data[0x2581u];
         if (astral_cps.len > UINT32_MAX) return jp.fail("table size exceeds uint32");
-        if (!pack_meta_buf(false, added_raw, added_offsets, added_norm, meta_buf)) {
+        if (!pack_meta_buf(false, vmap.count, extra_added, added_raw, added_offsets, added_norm, nullptr, meta_buf)) {
             return jp.fail("allocation failed");
         }
         out_enc = create_encoder_from_tables(
@@ -862,7 +916,8 @@ static bool build_from_json(JsonParser& jp, BpeEncoder*& out_enc, Buf<uint8_t>& 
     }
 
     if (vocab_ids.len > UINT32_MAX) return jp.fail("table size exceeds uint32");
-    if (!pack_meta_buf(has_nfc, added_raw, added_offsets, added_norm, meta_buf)) {
+    const int32_t* native_ids = (!has_nfc && !has_lstrip_added && added_ids.len) ? added_ids.data : nullptr;
+    if (!pack_meta_buf(has_nfc, vmap.count, extra_added, added_raw, added_offsets, added_norm, native_ids, meta_buf)) {
         return jp.fail("allocation failed");
     }
 
@@ -881,7 +936,16 @@ static bool build_from_json(JsonParser& jp, BpeEncoder*& out_enc, Buf<uint8_t>& 
         vocab_ids.len ? vocab_ids.data : nullptr,
         (uint32_t)added_norm.len,
         added_raw.len ? added_raw.data : nullptr,
-        added_offsets.data
+        added_offsets.data,
+        nullptr,
+        0u,
+        nullptr,
+        nullptr,
+        0u,
+        0u,
+        nullptr,
+        native_ids,
+        has_lstrip_added ? 1u : 0u
     );
     return out_enc != nullptr || jp.fail("native BPE encoder initialization failed");
 }
