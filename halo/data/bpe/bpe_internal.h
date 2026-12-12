@@ -18,6 +18,14 @@ enum : uint8_t {
 
 namespace halo_bpe {
 
+#if !defined(HALO_SCANNER_QWEN2) && !defined(HALO_SCANNER_O200K) && !defined(HALO_SCANNER_TEKKEN) && \
+    !defined(HALO_SCANNER_CHAR_SP)
+#define HALO_SCANNER_QWEN2 1
+#define HALO_SCANNER_O200K 1
+#define HALO_SCANNER_TEKKEN 1
+#define HALO_SCANNER_CHAR_SP 1
+#endif
+
 enum ScannerMode : uint32_t {
     SCANNER_QWEN2 = 0u,
     SCANNER_O200K = 1u,

@@ -30,7 +30,7 @@ from datasets.table import InMemoryTable
 from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _pack_bfd, _pack_wrapped
 
-from halo.data.bpe.encoder import Encoder
+from halo.data.bpe.encoder import ArrowEncodeBufferSlot, Encoder
 from halo.data.pipeline.map_cache_key import (
     map_cache_file_name,
     packed_cache_file_name,
@@ -425,6 +425,7 @@ def _write_native_text_cache(
     finalized = False
     try:
         if num_workers == 1:
+            slot = ArrowEncodeBufferSlot()
             for start, end in blocks:
                 arr = _extract_text_block(text_col, indices, start, end)
                 if len(arr) == 0:
@@ -436,21 +437,29 @@ def _write_native_text_cache(
                     add_eos=add_eos,
                     eos_id=eos_id,
                     include_attention_mask=include_attention_mask,
+                    buffer_slot=slot,
                 )
                 if table.num_rows > 0:
                     writer.write_table(table)
+                del table
         else:
+            max_in_flight = num_workers + 4
             states: queue.LifoQueue[int] = queue.LifoQueue(maxsize=num_workers)
+            buffer_pool: queue.LifoQueue[ArrowEncodeBufferSlot] = queue.LifoQueue(maxsize=max_in_flight)
+            for _ in range(max_in_flight):
+                buffer_pool.put(ArrowEncodeBufferSlot())
             with contextlib.ExitStack() as stack:
                 for _ in range(num_workers):
                     states.put(stack.enter_context(encoder.worker_state()))
 
-                def _encode_block(start: int, end: int) -> pa.Table | None:
+                def _encode_block(start: int, end: int) -> tuple[pa.Table | None, ArrowEncodeBufferSlot | None]:
                     state = states.get()
+                    slot: ArrowEncodeBufferSlot | None = None
                     try:
                         arr = _extract_text_block(text_col, indices, start, end)
                         if len(arr) == 0:
-                            return None
+                            return None, None
+                        slot = buffer_pool.get()
                         table = encoder.encode_arrow_batch(
                             arr,
                             truncate=truncate,
@@ -459,25 +468,42 @@ def _write_native_text_cache(
                             eos_id=eos_id,
                             include_attention_mask=include_attention_mask,
                             state_handle=state,
+                            buffer_slot=slot,
                         )
-                        return table if table.num_rows > 0 else None
+                        if table.num_rows == 0:
+                            del table
+                            buffer_pool.put(slot)
+                            slot = None
+                            return None, None
+                        out_slot = slot
+                        slot = None
+                        return table, out_slot
+                    except BaseException:
+                        if slot is not None:
+                            buffer_pool.put(slot)
+                        raise
                     finally:
                         states.put(state)
 
-                max_in_flight = num_workers + 4
                 with ThreadPoolExecutor(max_workers=num_workers) as pool:
-                    pending: collections.deque[Future[pa.Table | None]] = collections.deque()
+                    pending: collections.deque[Future[tuple[pa.Table | None, ArrowEncodeBufferSlot | None]]] = (
+                        collections.deque()
+                    )
                     block_iter = iter(blocks)
                     for _ in range(min(max_in_flight, len(blocks))):
                         pending.append(pool.submit(_encode_block, *next(block_iter)))
                     while pending:
-                        table = pending.popleft().result()
-                        next_block = next(block_iter, None)
-                        if next_block is not None:
-                            pending.append(pool.submit(_encode_block, *next_block))
-                        if table is not None:
-                            writer.write_table(table)
-                            del table
+                        table, slot = pending.popleft().result()
+                        try:
+                            next_block = next(block_iter, None)
+                            if next_block is not None:
+                                pending.append(pool.submit(_encode_block, *next_block))
+                            if table is not None:
+                                writer.write_table(table)
+                                del table
+                        finally:
+                            if slot is not None:
+                                buffer_pool.put(slot)
         writer.finalize()
         finalized = True
         os.replace(tmp_path, cache_path)
@@ -505,6 +531,7 @@ def _pack_native_shard(
 ) -> pa.Table:
     """Encode and pack ``[b_start, b_end)`` blocks on one thread's cloned native state."""
     tables: list[pa.Table] = []
+    slot = ArrowEncodeBufferSlot()
     with encoder.worker_state() as state:
         for b in range(b_start, b_end):
             start = int(block_raw_bounds[b])
@@ -519,6 +546,7 @@ def _pack_native_shard(
                     strategy=strategy,
                     expected_kept=expected_kept,
                     state_handle=state,
+                    buffer_slot=slot,
                 )
             )
     return tables[0] if len(tables) == 1 else pa.concat_tables(tables)

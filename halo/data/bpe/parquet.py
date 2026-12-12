@@ -1,4 +1,4 @@
-"""Page-parallel native C++ Parquet reader for single-row-group flat string files, sharing the native BPE library."""
+"""Page-parallel native C++ Parquet reader for single-row-group flat string files, compiled into its own .so."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from datasets import Features, Value
 
-from halo.data.bpe.encoder import NativeBuildError, load_shared_library, warm_native_bpe_build
+from halo.data.bpe.encoder import NativeBuildError, load_parquet_library, warm_native_bpe_build
 from halo.hardware import available_cpu_count
 from halo.log import warn_once
 
@@ -39,7 +39,7 @@ class _PageDesc(ctypes.Structure):
 
 
 class _NativeBufOwner:
-    """Owns one malloc-allocated buffer freed via ``halo_bpe_free`` when PyArrow releases its foreign buffer."""
+    """Owns one malloc-allocated buffer freed via ``halo_parquet_free`` when PyArrow releases its foreign buffer."""
 
     def __init__(self, free_fn, ptr: int) -> None:
         self._free = free_fn
@@ -175,8 +175,8 @@ def _decode_column(
             )
             if brc != 0:
                 return None
-            off_owner = _NativeBufOwner(lib.halo_bpe_free, out_offs.value or 0)
-            data_owner = _NativeBufOwner(lib.halo_bpe_free, out_data.value or 0)
+            off_owner = _NativeBufOwner(lib.halo_parquet_free, out_offs.value or 0)
+            data_owner = _NativeBufOwner(lib.halo_parquet_free, out_data.value or 0)
             rows = out_rows.value
             nbytes = out_bytes.value
             off_buf = pa.foreign_buffer(out_offs.value, (rows + 1) * 4, base=off_owner)
@@ -195,11 +195,11 @@ def _decode_column(
         return pa.chunked_array([item[0] for item in decoded if item is not None], type=pa.string())
     finally:
         if pages_ptr.value:
-            lib.halo_bpe_free(pages_ptr)
+            lib.halo_parquet_free(pages_ptr)
         if dict_data.value:
-            lib.halo_bpe_free(dict_data)
+            lib.halo_parquet_free(dict_data)
         if dict_offs.value:
-            lib.halo_bpe_free(dict_offs)
+            lib.halo_parquet_free(dict_offs)
 
 
 def load_native_parquet_table(
@@ -221,10 +221,10 @@ def load_native_parquet_table(
     if not is_native_parquet_eligible(meta, schema):
         return None
 
-    with warm_native_bpe_build(cache_dir=cache_dir):
+    with warm_native_bpe_build(cache_dir=cache_dir, include_parquet=True, keep_after_parquet=True):
         raw_bytes = Path(path).read_bytes()
         try:
-            lib = load_shared_library(cache_dir=cache_dir)
+            lib = load_parquet_library(cache_dir=cache_dir)
         except NativeBuildError as exc:
             warn_once(logger, f"Native Parquet reader unavailable ({exc}); falling back to datasets Parquet loader.")
             return None

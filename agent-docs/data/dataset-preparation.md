@@ -286,10 +286,14 @@ local non-VLM `--mode text` bakes without completion masking, `chat_template` ov
 `tokenizer_config.json` vs `tokenizer.json` equivalence (allowlisted unmodified fast class, no `auto_map`, null
 padding/truncation, no unrepresented added/special tokens or mutating flags), avoiding eager `AutoTokenizer` load and
 verifying the built native encoder with an HF-free self-probe while delegating `.backend_tokenizer` and any other
-unimplemented attribute lazily under a lock. On a
-non-VLM `--mode text` bake with the `hf` backend, `warm_native_bpe_build` starts the parallel build in a per-attempt
-staging directory under `$XDG_CACHE_HOME` or `$TMPDIR` while the tokenizer and dataset load, and `build_shared_library`
-collects the result (or compiles lazily on other paths) before verifying parity against the HF backend. For a local
+unimplemented attribute lazily under a lock. Right after reading `tokenizer.json`, `find_lazy_tokenizer` probes its
+top-level `pre_tokenizer` (`find_pre_tokenizer_scanner`) and starts a detached parallel warm build
+(`start_warm_native_bpe_build`, drained via `atexit` and aborted on rejection or error) compiling only the matched
+scanner's translation unit (falling back to all four scanners on any probe doubt) alongside a standalone Parquet shared
+library (`bpe_parquet_<digest>.so`, `load_parquet_library`). On a
+non-VLM `--mode text` bake with the `hf` backend, `warm_native_bpe_build` reuses any active warm build or starts one in
+a per-attempt staging directory under `$XDG_CACHE_HOME` or `$TMPDIR` while the tokenizer and dataset load, and
+`build_shared_library` collects the scanner-keyed `.so` (or compiles lazily on other paths) before verifying parity. For a local
 `.parquet` file under non-VLM `--mode text --pack_sequences` (`bfd` or `bfd_split`, EOS appended, `hf` backend, no
 `--test_size`), `run_dataset_preparation` validates the Parquet schema up front (refusing unconsumed image
 columns and missing declared columns) and reads the projected columns via PyArrow on a worker thread overlapped with
@@ -297,7 +301,7 @@ tokenizer and native-BPE setup; native-BPE runs stay in memory with a determinis
 tokenizers spill once to a single scratch Arrow file so the forked fused path can memory-map it. Direct `load_input_dataset` calls on a single-row-group, null-free local `.parquet` file with flat `BYTE_ARRAY`
 string columns (`SNAPPY` or `UNCOMPRESSED`, `PLAIN`/`RLE`/`RLE_DICTIONARY`, no `--test_size`, `g++` present) check
 Parquet metadata first, then overlap `warm_native_bpe_build` with reading the file and decode all columns in parallel
-through the same shared library (`halo/data/bpe/parquet.py`), stamping a deterministic path/size/mtime fingerprint; any
+through the standalone Parquet shared library (`halo/data/bpe/parquet.py`), stamping a deterministic path/size/mtime fingerprint; any
 other file or a column reaching 2 GiB takes `Dataset.from_parquet`. Every other input
 loads in a forked child process (kept disk-backed so an `InMemoryTable` never crosses the pipe), which sends the memory-mapped `DatasetDict` back over a pipe while the parent loads
 the tokenizer or processor and builds the native encoder; the child is reaped before any worker pool forks. Within that call (and standalone `tokenize_dataset` calls via a reentrant scope), `tokenizer_memo_scope` (`halo/data/tokenizer_memo.py`)
@@ -318,7 +322,8 @@ and every source column removed, `--mode text` cuts byte-balanced contiguous wor
 (`coordinated_map(balance_column=...)`) so skewed document lengths do not stall one worker. When the native C++ BPE
 encoder resolves on a non-VLM `--mode text` split without completion masking (`coordinated_native_text_map`),
 `tokenize_dataset` skips the forked worker pool, encodes blocks in-process across up to `--num_proc` threads (capped
-on follower ranks as in the fused path), and streams batches into one deterministically-keyed Arrow cache file under
+on follower ranks as in the fused path) using a bounded pool of reusable `ArrowEncodeBufferSlot` buffers returned after
+each synchronous `ArrowWriter.write_table` call, and streams batches into one deterministically-keyed Arrow cache file under
 `HF_DATASETS_CACHE` so cache reuse and multi-rank loading hold.
 
 The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker

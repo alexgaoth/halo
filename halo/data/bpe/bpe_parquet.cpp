@@ -571,6 +571,10 @@ int halo_parquet_decode_batch(
     return 0;
 }
 
+void halo_parquet_free(void* ptr) {
+    std::free(ptr);
+}
+
 }  // extern "C"
 #pragma GCC visibility pop
 

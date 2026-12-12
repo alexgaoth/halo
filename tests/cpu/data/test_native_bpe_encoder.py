@@ -21,6 +21,8 @@ from pathlib import Path
 import numpy as np
 import pyarrow as pa
 import pytest
+from datasets import Dataset, Features, Sequence, Value
+from datasets.arrow_writer import ArrowWriter
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
@@ -28,15 +30,20 @@ from halo.data.bpe import encoder as bpe_encoder
 from halo.data.bpe.encoder import (
     O200K_PATTERN,
     QWEN2_PATTERN,
+    SCANNER_QWEN2,
+    SCANNER_TEKKEN,
     TEKKEN_PATTERN,
+    ArrowEncodeBufferSlot,
     Encoder,
     NativeBuildError,
+    build_parquet_library,
     build_shared_library,
     load_shared_library,
     supports_fast_batch_encode,
     try_build,
     warm_native_bpe_build,
 )
+from halo.data.pipeline import coordinated_map
 
 _EOS = "<|im_end|>"
 _SPECIAL = "<|im_start|>"
@@ -1641,23 +1648,25 @@ def test_gemma4_cached_char_sp_parity():
         enc.close()
 
 
-def test_native_bpe_exported_symbols_and_no_libstdcpp(tmp_path):
-    """Built shared library keeps -fvisibility=hidden with the exact 12 halo_* exports and no libstdc++ dep."""
-    so_path = bpe_encoder.build_shared_library(cache_dir=tmp_path)
+def _read_exported_symbols(so_path: Path) -> set[str]:
     nm = subprocess.run(
         ["nm", "-D", "--defined-only", str(so_path)],
         check=True,
         capture_output=True,
         text=True,
     )
-    exported = {
+    return {
         line.split()[-1]
         for line in nm.stdout.splitlines()
         if len(line.split()) >= 3
         and line.split()[1] in {"T", "W", "B", "D", "R"}
         and not line.split()[-1].startswith("_")
     }
-    expected = {
+
+
+def test_native_bpe_exported_symbols_and_no_libstdcpp(tmp_path):
+    """BPE (full and scanner-selective) and Parquet shared libraries keep -fvisibility=hidden and no libstdc++."""
+    expected_bpe = {
         "halo_bpe_add_added_patterns",
         "halo_bpe_char_sp_split_info",
         "halo_bpe_clone_state",
@@ -1668,12 +1677,20 @@ def test_native_bpe_exported_symbols_and_no_libstdcpp(tmp_path):
         "halo_bpe_free",
         "halo_bpe_scan_debug",
         "halo_pack_bfd",
+    }
+    expected_parquet = {
         "halo_parquet_decode_batch",
+        "halo_parquet_free",
         "halo_parquet_scan_column",
     }
-    assert exported == expected
-    ldd = subprocess.run(["ldd", str(so_path)], check=True, capture_output=True, text=True)
-    assert "libstdc++" not in ldd.stdout
+    for so_path, expected in (
+        (build_shared_library(cache_dir=tmp_path), expected_bpe),
+        (build_shared_library(cache_dir=tmp_path, scanner=SCANNER_TEKKEN), expected_bpe),
+        (build_parquet_library(cache_dir=tmp_path), expected_parquet),
+    ):
+        assert _read_exported_symbols(so_path) == expected
+        ldd = subprocess.run(["ldd", str(so_path)], check=True, capture_output=True, text=True)
+        assert "libstdc++" not in ldd.stdout
 
 
 def test_resolve_compiler_version_missing_gxx_raises_loudly(monkeypatch):
@@ -1906,6 +1923,164 @@ def test_native_added_token_splitting_edges_and_flag_fallbacks(pattern: str):
                 _assert_batch_and_arrow_parity(flag_tok, flag_enc, simple_docs, expected_hf_fallbacks=1)
         finally:
             flag_enc.close()
+
+
+def test_scanner_selective_build_rejects_wrong_scanner_and_isolates_two_tokenizers(tmp_path):
+    """Scanner-selective .so fails loud with RuntimeError on an uncompiled scanner and isolates distinct scanners."""
+    tekken_so = build_shared_library(cache_dir=tmp_path, scanner=SCANNER_TEKKEN)
+    qwen2_so = build_shared_library(cache_dir=tmp_path, scanner=SCANNER_QWEN2)
+    assert tekken_so != qwen2_so
+    assert "_tekken_" in tekken_so.name
+    assert "_qwen2_" in qwen2_so.name
+
+    tekken_tok = _make_qwen2_tokenizer(use_nfc=False, pattern=TEKKEN_PATTERN, with_added_tokens=True)
+    qwen2_tok = _make_qwen2_tokenizer(use_nfc=False, pattern=QWEN2_PATTERN, with_added_tokens=True)
+
+    # Encoding a Qwen2 tokenizer through a Tekken-only .so must raise RuntimeError (never silent HF fallback).
+    tekken_lib = load_shared_library(cache_dir=tmp_path, scanner=SCANNER_TEKKEN)
+    qwen2_json = qwen2_tok.backend_tokenizer.to_str().encode("utf-8")
+    err_buf = ctypes.create_string_buffer(512)
+    meta_ptr = ctypes.POINTER(ctypes.c_uint8)()
+    meta_len = ctypes.c_uint32(0)
+    qwen2_buf = np.frombuffer(qwen2_json, dtype=np.uint8)
+    handle = tekken_lib.halo_bpe_create_from_json(
+        qwen2_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        len(qwen2_json),
+        ctypes.byref(meta_ptr),
+        ctypes.byref(meta_len),
+        err_buf,
+        len(err_buf),
+    )
+    assert handle != 0
+    if meta_ptr:
+        tekken_lib.halo_bpe_free(meta_ptr)
+    wrong_enc = Encoder(qwen2_tok.backend_tokenizer, tekken_lib, handle)
+    try:
+        with pytest.raises(RuntimeError, match="halo_bpe_encode_batch failed with code -1"):
+            wrong_enc.encode_batch(["hello world 123"])
+        with pytest.raises(RuntimeError, match="halo_bpe_encode_arrow_batch failed with code -1"):
+            wrong_enc.encode_arrow_batch(
+                pa.array(["hello world 123"], type=pa.string()),
+                truncate=False,
+                cap=0,
+                add_eos=False,
+                eos_id=None,
+                include_attention_mask=False,
+            )
+    finally:
+        wrong_enc.close()
+
+    # Two tokenizers with different scanners in the same process each build/load their own .so and match HF.
+    tekken_tok.native_build_scanner = SCANNER_TEKKEN
+    qwen2_tok.native_build_scanner = SCANNER_QWEN2
+    enc_tekken = try_build(tekken_tok, cache_dir=tmp_path)
+    enc_qwen2 = try_build(qwen2_tok, cache_dir=tmp_path)
+    assert isinstance(enc_tekken, Encoder) and isinstance(enc_qwen2, Encoder)
+    try:
+        docs = ["The quick brown fox 12345!", "I'm sure they've got it.", "a\tb\nc   d"]
+        _assert_batch_and_arrow_parity(tekken_tok, enc_tekken, docs, expected_hf_fallbacks=0)
+        _assert_batch_and_arrow_parity(qwen2_tok, enc_qwen2, docs, expected_hf_fallbacks=0)
+    finally:
+        enc_tekken.close()
+        enc_qwen2.close()
+
+
+def test_pooled_arrow_buffer_reuse_safety_and_fallback_splicing(tmp_path, monkeypatch):
+    """Pooled Arrow output buffers are never overwritten before write_table finishes and handle fallback splicing."""
+    tok = _make_qwen2_tokenizer(use_nfc=False, pattern=TEKKEN_PATTERN, with_added_tokens=True)
+    tok.add_tokens([AddedToken("<LSTRIP>", lstrip=True, normalized=False)])
+    enc = try_build(tok)
+    assert isinstance(enc, Encoder)
+    try:
+        # 24 blocks across 2 workers (pool size = 6 -> 4x reuse per slot).
+        n_blocks, block_rows = 24, 16
+        docs = [
+            f"block_{b:02d}_row_{r:02d} The quick brown fox {b * 100 + r}!"
+            for b in range(n_blocks)
+            for r in range(block_rows)
+        ]
+        ds = Dataset.from_dict({"text": docs})
+        expected_ids = [ids + [tok.eos_token_id] for ids in _hf_ids(tok, docs)]
+
+        orig_write_table = ArrowWriter.write_table
+        write_calls = 0
+
+        def _checking_write_table(self, pa_table: pa.Table, *args, **kwargs):
+            nonlocal write_calls
+            before_ids = pa_table.column("input_ids").to_pylist()
+            before_mask = pa_table.column("attention_mask").to_pylist()
+            # Yield CPU so workers race to overwrite any prematurely returned buffer slot.
+            time.sleep(0.002)
+            assert pa_table.column("input_ids").to_pylist() == before_ids
+            assert pa_table.column("attention_mask").to_pylist() == before_mask
+            write_calls += 1
+            return orig_write_table(self, pa_table, *args, **kwargs)
+
+        monkeypatch.setattr(ArrowWriter, "write_table", _checking_write_table)
+
+        cache_file = tmp_path / "pooled_text.arrow"
+        features = Features({"input_ids": Sequence(Value("int32")), "attention_mask": Sequence(Value("int32"))})
+        coordinated_map._write_native_text_cache(
+            ds,
+            "text",
+            enc,
+            str(cache_file),
+            features=features,
+            truncate=False,
+            cap=0,
+            add_eos=True,
+            eos_id=tok.eos_token_id,
+            include_attention_mask=True,
+            num_proc=2,
+            block_size=block_rows,
+        )
+        assert write_calls == n_blocks
+        written = Dataset.from_file(str(cache_file))
+        assert written["input_ids"] == expected_ids
+        assert written["attention_mask"] == [[1] * len(row) for row in expected_ids]
+
+        # Fallback splicing (n_fallbacks > 0) returns fresh buffers unaffected by subsequent slot reuse.
+        slot = ArrowEncodeBufferSlot()
+        fb_docs = ["clean first doc", "prefix   <LSTRIP> suffix", "clean third doc"]
+        enc.reset_stats()
+        fb_tbl = enc.encode_arrow_batch(
+            pa.array(fb_docs, type=pa.string()),
+            truncate=False,
+            cap=0,
+            add_eos=False,
+            eos_id=None,
+            include_attention_mask=True,
+            buffer_slot=slot,
+        )
+        assert enc.fallback_docs == 1
+        fb_expected = _hf_ids(tok, fb_docs)
+        # Overwrite the same slot with a completely different batch.
+        other_docs = ["completely different content 987654321 " * 4 for _ in range(8)]
+        other_tbl = enc.encode_arrow_batch(
+            pa.array(other_docs, type=pa.string()),
+            truncate=False,
+            cap=0,
+            add_eos=False,
+            eos_id=None,
+            include_attention_mask=True,
+            buffer_slot=slot,
+        )
+        assert fb_tbl.column("input_ids").to_pylist() == fb_expected
+        assert other_tbl.column("input_ids").to_pylist() == _hf_ids(tok, other_docs)
+
+        # Packed encode_and_pack_arrow_block reusing one slot across blocks matches unpooled output.
+        pack_slot = ArrowEncodeBufferSlot()
+        for b in range(4):
+            blk = pa.array(docs[b * block_rows : (b + 1) * block_rows], type=pa.string())
+            pooled_packed = enc.encode_and_pack_arrow_block(
+                blk, eos_id=tok.eos_token_id, seq_length=64, strategy="bfd", buffer_slot=pack_slot
+            )
+            unpooled_packed = enc.encode_and_pack_arrow_block(
+                blk, eos_id=tok.eos_token_id, seq_length=64, strategy="bfd"
+            )
+            assert pooled_packed.equals(unpooled_packed)
+    finally:
+        enc.close()
 
 
 if __name__ == "__main__":

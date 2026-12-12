@@ -261,15 +261,25 @@ int halo_bpe_scan_debug(
 ) {
     if (!out_piece_offsets || !out_num_pieces || !out_fallback) return -1;
     bool nfc = has_nfc != 0u;
+#ifdef HALO_SCANNER_QWEN2
     if (scanner_mode == SCANNER_QWEN2) {
         return scan_debug_qwen2(data, len, out_piece_offsets, out_num_pieces, out_fallback, nfc);
     }
+#endif
+#ifdef HALO_SCANNER_O200K
     if (scanner_mode == SCANNER_O200K) {
         return scan_debug_o200k(data, len, out_piece_offsets, out_num_pieces, out_fallback, nfc);
     }
+#endif
+#ifdef HALO_SCANNER_TEKKEN
     if (scanner_mode == SCANNER_TEKKEN) {
         return scan_debug_tekken(data, len, out_piece_offsets, out_num_pieces, out_fallback, nfc);
     }
+#endif
+    (void)scanner_mode;
+    (void)data;
+    (void)len;
+    (void)nfc;
     return -1;
 }
 
