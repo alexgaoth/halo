@@ -1,8 +1,8 @@
+#pragma once
+
 #include "bpe_internal.h"
 
 namespace halo_bpe {
-
-namespace {
 
 enum ScanStatus : uint8_t {
     SCAN_NO_MATCH = 0u,
@@ -131,50 +131,6 @@ static inline bool scan_next_piece_o200k_family(
     }
 
     return scan_whitespace_piece(s, pos, p1, end, cp0, have_c1, cp1, len1, cls1, piece_end, has_nfc);
-}
-
-}  // namespace
-
-uint8_t BpeEncoder::encode_doc_o200k(
-    const uint8_t* data, uint32_t len, bool check_nfc, bool truncate, OutSink& sink
-) {
-    return encode_doc_with_scanner(
-        *this, data, len, check_nfc, truncate, sink, scan_next_piece_o200k_family<true, true>
-    );
-}
-
-uint8_t BpeEncoder::encode_doc_tekken(
-    const uint8_t* data, uint32_t len, bool check_nfc, bool truncate, OutSink& sink
-) {
-    return encode_doc_with_scanner(
-        *this, data, len, check_nfc, truncate, sink, scan_next_piece_o200k_family<false, false>
-    );
-}
-
-int scan_debug_o200k(
-    const uint8_t* data,
-    uint32_t len,
-    const uint32_t** out_offsets,
-    uint32_t* out_num,
-    uint8_t* out_fb,
-    bool has_nfc
-) {
-    return scan_debug_with_scanner(
-        data, len, out_offsets, out_num, out_fb, has_nfc, scan_next_piece_o200k_family<true, true>
-    );
-}
-
-int scan_debug_tekken(
-    const uint8_t* data,
-    uint32_t len,
-    const uint32_t** out_offsets,
-    uint32_t* out_num,
-    uint8_t* out_fb,
-    bool has_nfc
-) {
-    return scan_debug_with_scanner(
-        data, len, out_offsets, out_num, out_fb, has_nfc, scan_next_piece_o200k_family<false, false>
-    );
 }
 
 }  // namespace halo_bpe

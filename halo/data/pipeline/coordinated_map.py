@@ -1,17 +1,19 @@
 """Rank-coordinated dataset map, filter, whole-dataset transform and pack: the load rank runs each operation to a
 deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` to a directory all ranks share."""
 
+import collections
 import contextlib
 import functools
 import hashlib
 import inspect
 import logging
 import os
+import queue
 import shutil
 import types
 import uuid
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 import datasets
@@ -19,8 +21,9 @@ import multiprocess
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-from datasets import Dataset, DatasetDict, load_from_disk
+from datasets import Dataset, DatasetDict, Features, load_from_disk
 from datasets import fingerprint as hf_fingerprint
+from datasets.arrow_writer import ArrowWriter
 from datasets.formatting import get_formatter
 from datasets.formatting.formatting import LazyBatch
 from datasets.table import InMemoryTable
@@ -59,6 +62,8 @@ _fork_callables: dict[str, Callable] = {}
 
 # The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
 _PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
+# Rows encoded per native text block before streaming into the on-disk Arrow cache file.
+_NATIVE_TEXT_BLOCK_ROWS = 512
 # ``Dataset.map`` kwargs the byte-balanced driver handles; anything else falls through to ``Dataset.map``.
 _BALANCED_MAP_KWARGS = frozenset(
     {"batched", "batch_size", "features", "remove_columns", "fn_kwargs", "writer_batch_size"}
@@ -384,6 +389,107 @@ def _extract_text_block(text_col: pa.ChunkedArray, indices: pa.ChunkedArray | No
     return block
 
 
+def _with_source_format(result: Dataset, source: Dataset) -> Dataset:
+    source_format = source.format
+    return result.with_format(
+        source_format["type"],
+        columns=list(result.column_names),
+        output_all_columns=source_format["output_all_columns"],
+        **source_format["format_kwargs"],
+    )
+
+
+def _write_native_text_cache(
+    dataset: Dataset,
+    text_column: str,
+    encoder: Encoder,
+    cache_path: str,
+    *,
+    features: Features,
+    truncate: bool,
+    cap: int,
+    add_eos: bool,
+    eos_id: int | None,
+    include_attention_mask: bool,
+    num_proc: int,
+    block_size: int = _NATIVE_TEXT_BLOCK_ROWS,
+) -> None:
+    """Encode ``text_column`` in-process on threads and stream batches to ``cache_path`` atomically."""
+    n = len(dataset)
+    blocks = [(start, min(start + block_size, n)) for start in range(0, n, block_size)]
+    text_col = dataset.data.column(text_column)
+    indices = dataset._indices.column("indices") if dataset._indices is not None else None
+    num_workers = max(1, min(num_proc, len(blocks)))
+    tmp_path = f"{cache_path}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+    writer = ArrowWriter(path=tmp_path, features=features, writer_batch_size=block_size)
+    finalized = False
+    try:
+        if num_workers == 1:
+            for start, end in blocks:
+                arr = _extract_text_block(text_col, indices, start, end)
+                if len(arr) == 0:
+                    continue
+                table = encoder.encode_arrow_batch(
+                    arr,
+                    truncate=truncate,
+                    cap=cap,
+                    add_eos=add_eos,
+                    eos_id=eos_id,
+                    include_attention_mask=include_attention_mask,
+                )
+                if table.num_rows > 0:
+                    writer.write_table(table)
+        else:
+            states: queue.LifoQueue[int] = queue.LifoQueue(maxsize=num_workers)
+            with contextlib.ExitStack() as stack:
+                for _ in range(num_workers):
+                    states.put(stack.enter_context(encoder.worker_state()))
+
+                def _encode_block(start: int, end: int) -> pa.Table | None:
+                    state = states.get()
+                    try:
+                        arr = _extract_text_block(text_col, indices, start, end)
+                        if len(arr) == 0:
+                            return None
+                        table = encoder.encode_arrow_batch(
+                            arr,
+                            truncate=truncate,
+                            cap=cap,
+                            add_eos=add_eos,
+                            eos_id=eos_id,
+                            include_attention_mask=include_attention_mask,
+                            state_handle=state,
+                        )
+                        return table if table.num_rows > 0 else None
+                    finally:
+                        states.put(state)
+
+                max_in_flight = num_workers + 4
+                with ThreadPoolExecutor(max_workers=num_workers) as pool:
+                    pending: collections.deque[Future[pa.Table | None]] = collections.deque()
+                    block_iter = iter(blocks)
+                    for _ in range(min(max_in_flight, len(blocks))):
+                        pending.append(pool.submit(_encode_block, *next(block_iter)))
+                    while pending:
+                        table = pending.popleft().result()
+                        next_block = next(block_iter, None)
+                        if next_block is not None:
+                            pending.append(pool.submit(_encode_block, *next_block))
+                        if table is not None:
+                            writer.write_table(table)
+                            del table
+        writer.finalize()
+        finalized = True
+        os.replace(tmp_path, cache_path)
+    except BaseException:
+        if not finalized:
+            with contextlib.suppress(Exception):
+                writer.close()
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
+
 def _pack_native_shard(
     encoder: Encoder,
     text_col: pa.ChunkedArray,
@@ -602,16 +708,16 @@ def _cached_map_or_filter(
         )
 
 
-def supports_native_fused_text_pack(dataset: Dataset | DatasetDict, column: str, strategy: str) -> bool:
-    """Whether ``dataset`` qualifies for in-process native fused raw-text encoding and ``strategy`` packing."""
-    if not (
-        isinstance(dataset, Dataset)
-        and len(dataset)
-        and strategy in FUSED_PACK_STRATEGIES
-        and column in dataset.column_names
-    ):
+def supports_native_text_map(dataset: Dataset | DatasetDict, column: str) -> bool:
+    """Whether ``dataset`` qualifies for in-process threaded native raw-text tokenization on ``column``."""
+    if not (isinstance(dataset, Dataset) and len(dataset) and column in dataset.column_names):
         return False
     return any(check(dataset.data.column(column).type) for check in _STRING_TYPES)
+
+
+def supports_native_fused_text_pack(dataset: Dataset | DatasetDict, column: str, strategy: str) -> bool:
+    """Whether ``dataset`` qualifies for in-process native fused raw-text encoding and ``strategy`` packing."""
+    return strategy in FUSED_PACK_STRATEGIES and supports_native_text_map(dataset, column)
 
 
 def supports_fused_text_pack(dataset: Dataset | DatasetDict, column: str, num_proc: int, strategy: str) -> bool:
@@ -638,6 +744,66 @@ def coordinated_map(
     return _cached_map_or_filter(
         "map", dataset, map_fn, desc, num_proc, map_kwargs, cache_key_extras, balance_column=balance_column
     )
+
+
+def coordinated_native_text_map(
+    dataset: Dataset,
+    map_fn: Callable,
+    *,
+    text_column: str,
+    native_encoder: Encoder,
+    features: Features,
+    truncate: bool,
+    cap: int,
+    add_eos: bool,
+    eos_id: int | None,
+    include_attention_mask: bool,
+    desc: str | None = None,
+    num_proc: int = DATASET_NUM_PROC,
+    cache_key_extras: dict | None = None,
+) -> Dataset:
+    """COLLECTIVE: encode ``text_column`` in-process on threads into one deterministically-cached Arrow file under the
+    datasets cache, matching :func:`coordinated_map`'s cache reuse, multi-rank, format and schema contracts."""
+    operation_name = f"map operation ({desc})" if desc else "map operation"
+    cache_dir = ensure_cache_dir()
+    native_extras = {
+        **(cache_key_extras or {}),
+        "native_text_map": True,
+        "text_column": text_column,
+        "truncate": truncate,
+        "cap": cap,
+        "add_eos": add_eos,
+        "eos_id": eos_id,
+        "include_attention_mask": include_attention_mask,
+    }
+    cache_file_name = map_cache_file_name(
+        "map", map_fn, dataset, desc, {"features": features}, cache_key_extras=native_extras
+    )
+    cache_path = os.path.join(cache_dir, cache_file_name)
+    # Followers run concurrently across local ranks, so each takes its share of threads as in the forked path.
+    effective_proc = max(1, num_proc // get_local_world_size()) if not is_fs_load_rank() else num_proc
+
+    def _run_native() -> Dataset:
+        if not os.path.exists(cache_path):
+            _write_native_text_cache(
+                dataset,
+                text_column,
+                native_encoder,
+                cache_path,
+                features=features,
+                truncate=truncate,
+                cap=cap,
+                add_eos=add_eos,
+                eos_id=eos_id,
+                include_attention_mask=include_attention_mask,
+                num_proc=effective_proc,
+            )
+        return Dataset.from_file(cache_path)
+
+    result = run_load_rank_first(_run_native, operation_name)
+    result = _with_source_format(result, dataset)
+    stamp_cache_key(result, cache_file_name)
+    return result
 
 
 def coordinated_map_and_pack(
@@ -722,13 +888,7 @@ def coordinated_map_and_pack(
             return Dataset(InMemoryTable(table), fingerprint=fingerprint)
 
         packed = run_load_rank_first(_run_native, operation_name)
-        source_format = dataset.format
-        packed = packed.with_format(
-            source_format["type"],
-            columns=list(packed.column_names),
-            output_all_columns=source_format["output_all_columns"],
-            **source_format["format_kwargs"],
-        )
+        packed = _with_source_format(packed, dataset)
         stamp_cache_key(packed, cache_key)
         return packed, kept_total
 
@@ -746,16 +906,7 @@ def coordinated_map_and_pack(
         balance_column=balance_column,
         fused_pack=(seq_length, strategy, shards),
     )
-    source_format = dataset.format
-    return (
-        packed.with_format(
-            source_format["type"],
-            columns=list(packed.column_names),
-            output_all_columns=source_format["output_all_columns"],
-            **source_format["format_kwargs"],
-        ),
-        kept_total,
-    )
+    return _with_source_format(packed, dataset), kept_total
 
 
 def coordinated_filter(
