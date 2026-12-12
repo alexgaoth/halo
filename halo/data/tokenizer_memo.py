@@ -26,7 +26,11 @@ def _memoized(kind: str, obj: Any, read: Callable[[Any], Any]) -> Any:
 
 @contextlib.contextmanager
 def tokenizer_memo_scope() -> Iterator[None]:
-    """Reuse ``backend.to_str()``, its UTF-8/sha256, and ``len(tokenizer)`` per object within a block."""
+    """Reuse ``backend.to_str()``, its UTF-8/sha256, and ``len(tokenizer)`` per object within a block; nested scopes
+    reuse the active memo."""
+    if _active_memo.get() is not None:
+        yield
+        return
     token = _active_memo.set({})
     try:
         yield

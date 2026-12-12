@@ -26,14 +26,17 @@ from halo.data.pipeline.coordinated_map import (
     coordinated_filter,
     coordinated_map,
     coordinated_map_and_pack,
+    coordinated_native_text_map,
     resolve_map_num_proc,
     supports_fused_text_pack,
     supports_native_fused_text_pack,
+    supports_native_text_map,
 )
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.tokenizer_memo import tokenizer_memo_scope
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
 from halo.data.vlm_render import (
     VLM_GRID_COLUMNS,
@@ -243,6 +246,16 @@ def _bake_labels(
     )
 
 
+def _find_native_fused_encoder(tokenizer: PreTrainedTokenizer, config: PreprocessingConfig) -> Encoder | None:
+    if config.tokenizer_backend == "gigatoken":
+        return None
+    encoder_key = resolve_cached_encoder_key(tokenizer)
+    if encoder_key is None:
+        return None
+    return resolve_cached_encoder(encoder_key, tokenizer)
+
+
+@tokenizer_memo_scope()
 def tokenize_dataset(
     dataset: Dataset,
     tokenizer: PreTrainedTokenizer,
@@ -261,20 +274,51 @@ def tokenize_dataset(
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
     original_len = len(dataset)
+    num_proc = resolve_map_num_proc(config.num_proc)
+    # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
+    remove_columns = list(dataset.column_names)
+    row_processor = _row_processor(config, tokenizer, eos_token_ids)
+    native_encoder: Encoder | None = None
     map_kwargs: dict[str, Any] = {}
     if config.mode == "text":
+        features = _TEXT_PACKED_FEATURES if config.pack_sequences else _TEXT_UNPACKED_FEATURES
         map_kwargs["batched"] = True
-        map_kwargs["features"] = _TEXT_PACKED_FEATURES if config.pack_sequences else _TEXT_UNPACKED_FEATURES
+        map_kwargs["features"] = features
         map_kwargs["balance_column"] = config.text_field
-    tokenized = coordinated_map(
-        dataset,
-        _row_processor(config, tokenizer, eos_token_ids),
-        desc=f"tokenizing {split_name}",
-        num_proc=resolve_map_num_proc(config.num_proc),
-        # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
-        remove_columns=list(dataset.column_names),
-        **map_kwargs,
-    )
+        if (
+            not config.is_vlm
+            and not config.train_on_completions_only
+            and supports_native_text_map(dataset, config.text_field)
+        ):
+            native_encoder = _find_native_fused_encoder(tokenizer, config)
+
+    if native_encoder is not None:
+        eos_id = tokenizer.eos_token_id
+        add_eos = config.append_eos and eos_id is not None
+        cap = max(0, config.max_length - 1) if add_eos else max(0, config.max_length)
+        tokenized = coordinated_native_text_map(
+            dataset,
+            row_processor,
+            text_column=config.text_field,
+            native_encoder=native_encoder,
+            features=features,
+            truncate=not config.pack_sequences,
+            cap=cap,
+            add_eos=add_eos,
+            eos_id=eos_id,
+            include_attention_mask=not config.pack_sequences,
+            desc=f"tokenizing {split_name}",
+            num_proc=num_proc,
+        )
+    else:
+        tokenized = coordinated_map(
+            dataset,
+            row_processor,
+            desc=f"tokenizing {split_name}",
+            num_proc=num_proc,
+            remove_columns=remove_columns,
+            **map_kwargs,
+        )
     drop_context = f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
     if config.mode == "text":
         # Text mode drops rejected rows inside the batched map, skipping a second full-corpus filter pass.
@@ -299,15 +343,6 @@ def tokenize_dataset(
     tokenized = _bake_labels(tokenized, tokenizer, config, split_name, eos_token_ids)
     _reject_fully_masked_labels(tokenized, split_name)
     return tokenized
-
-
-def _find_native_fused_encoder(tokenizer: PreTrainedTokenizer, config: PreprocessingConfig) -> Encoder | None:
-    if config.tokenizer_backend == "gigatoken":
-        return None
-    encoder_key = resolve_cached_encoder_key(tokenizer)
-    if encoder_key is None:
-        return None
-    return resolve_cached_encoder(encoder_key, tokenizer)
 
 
 def uses_fused_text_pack(dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig) -> bool:
