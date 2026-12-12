@@ -2,7 +2,7 @@
 [compare] inkling2-small-data-processing-cpu16: 10 measured launches and 2 discarded warm-up launches, each a cold data-processing run over the whole sample on 16 pinned CPUs. A launch an earlier run of the same base, head and kit finished is read back.
 
 Fetching 10 files:   0%|          | 0/10 [00:00<?, ?it/s]
-Fetching 10 files: 100%|██████████| 10/10 [00:00<00:00, 1986.13it/s]
+Fetching 10 files: 100%|██████████| 10/10 [00:00<00:00, 1729.68it/s]
 [compare] inkling2-small-data-processing-cpu16 whole sample head in /tmp/track-root-ab/results/inkling2-small-data-processing-cpu16/sample/warm-up-head
 [compare] inkling2-small-data-processing-cpu16 whole sample base in /tmp/track-root-ab/results/inkling2-small-data-processing-cpu16/sample/warm-up-base
 [compare] inkling2-small-data-processing-cpu16 whole sample base in /tmp/track-root-ab/results/inkling2-small-data-processing-cpu16/sample/base-1
@@ -15,9 +15,9 @@ Fetching 10 files: 100%|██████████| 10/10 [00:00<00:00, 1986
 [compare] inkling2-small-data-processing-cpu16 whole sample base in /tmp/track-root-ab/results/inkling2-small-data-processing-cpu16/sample/base-4
 [compare] inkling2-small-data-processing-cpu16 whole sample base in /tmp/track-root-ab/results/inkling2-small-data-processing-cpu16/sample/base-5
 [compare] inkling2-small-data-processing-cpu16 whole sample head in /tmp/track-root-ab/results/inkling2-small-data-processing-cpu16/sample/head-5
-inkling2-small-data-processing-cpu16: base f08583f65e4b, head 5a48dd43ac1e
+inkling2-small-data-processing-cpu16: base f08583f65e4b, head 0e42df9f4da2
 CPU only: 16 map workers on CPUs 0-15
 point                          base rows/s         head rows/s  speedup  checks
-whole sample                       3,645.1            44,583.1   12.231  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
-gain (geometric mean over 1 of 1 points): 12.231 (+1123.1%, 1 points outside noise)
+whole sample                       3,511.4            46,082.9   13.124  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
+gain (geometric mean over 1 of 1 points): 13.124 (+1212.4%, 1 points outside noise)
 [compare] wrote /tmp/track-root-ab/results/inkling2-small-data-processing-cpu16/result.json
