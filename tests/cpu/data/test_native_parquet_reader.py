@@ -493,5 +493,28 @@ def test_cached_fineweb_100k_load_input_dataset_parity(tmp_path: Path):
     assert sha.hexdigest() == "387c4828c71b4461d730216b73216f3bd748445a3dada02bd49e5a1d554933c5"
 
 
+def test_parquet_build_failure_raises_immediately_without_hanging(tmp_path: Path, monkeypatch):
+    """A failing Parquet compile raises NativeBuildError promptly in both standalone and overlapped warm builds."""
+    src_name, flags = bpe_encoder._PARQUET_TRANSLATION_UNIT
+    monkeypatch.setattr(bpe_encoder, "_PARQUET_TRANSLATION_UNIT", (src_name, (*flags, "-fhalo-bad-parquet-flag")))
+
+    # Standalone build_parquet_library fails loudly and cleans up staging dirs.
+    t0 = time.monotonic()
+    with pytest.raises(bpe_encoder.NativeBuildError, match="fhalo-bad-parquet-flag"):
+        bpe_encoder.build_parquet_library(cache_dir=tmp_path / "solo")
+    assert time.monotonic() - t0 < 10.0
+    assert not list((tmp_path / "solo").glob(".bpe_build_*"))
+
+    # Overlapped warm build (Parquet + BPE) fails wait_parquet immediately without hanging for BPE or forever.
+    overlap_dir = tmp_path / "overlap"
+    t1 = time.monotonic()
+    with pytest.raises(bpe_encoder.NativeBuildError, match="fhalo-bad-parquet-flag"):
+        with bpe_encoder.warm_native_bpe_build(cache_dir=overlap_dir, include_parquet=True):
+            bpe_encoder.build_parquet_library(cache_dir=overlap_dir)
+    assert time.monotonic() - t1 < 10.0
+    assert bpe_encoder._warm_build is None
+    assert not list(overlap_dir.glob(".bpe_build_*"))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

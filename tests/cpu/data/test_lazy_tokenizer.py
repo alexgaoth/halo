@@ -4,6 +4,8 @@
 import hashlib
 import json
 import os
+import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -22,7 +24,7 @@ from halo.data.bpe.encoder import (
     supports_fast_batch_encode,
     try_build,
 )
-from halo.data.bpe.lazy_tokenizer import LazyFastTokenizer, find_lazy_tokenizer
+from halo.data.bpe.lazy_tokenizer import LazyFastTokenizer, find_lazy_tokenizer, find_pre_tokenizer_scanner
 from halo.data.pipeline import map_cache_key
 from halo.data.pipeline.text_rows import build_text_row_processor
 from halo.data.preprocessed import prepare_dataset_tool
@@ -543,6 +545,146 @@ def test_lazy_tokenizer_handles_added_token_with_non_simple_flags_via_hf(tmp_pat
     finally:
         enc.close()
         bpe_encoder._encoder_cache.clear()
+
+
+def test_find_pre_tokenizer_scanner_handles_valid_nested_and_ambiguous_inputs(tmp_path: Path):
+    """Top-level pre_tokenizer probe resolves all 4 native scanners and returns None on any doubt."""
+
+    def seq(pat: str) -> dict[str, object]:
+        return {
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": pat}, "behavior": "Isolated", "invert": False},
+                {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False},
+            ],
+        }
+
+    char_sp = {"type": "Split", "pattern": {"String": " "}, "behavior": "MergedWithPrevious", "invert": False}
+
+    for pre, expected in (
+        (seq(QWEN2_PATTERN), bpe_encoder.SCANNER_QWEN2),
+        (seq(O200K_PATTERN), bpe_encoder.SCANNER_O200K),
+        (seq(TEKKEN_PATTERN), bpe_encoder.SCANNER_TEKKEN),
+        (char_sp, bpe_encoder.SCANNER_CHAR_SP),
+    ):
+        # Nested keys named "pre_tokenizer" and string values must not confuse the top-level probe.
+        doc = {
+            "version": "1.0",
+            "note": "pre_tokenizer",
+            "model": {"pre_tokenizer": {"type": "Whitespace"}},
+            "pre_tokenizer": pre,
+            "added_tokens": [{"content": "pre_tokenizer"}],
+        }
+        assert find_pre_tokenizer_scanner(json.dumps(doc).encode("utf-8")) == expected
+
+    # Missing, nested-only, ambiguous duplicate, unknown regex/type, malformed JSON, non-dict root -> None.
+    assert find_pre_tokenizer_scanner(b'{"version":"1.0"}') is None
+    assert find_pre_tokenizer_scanner(json.dumps({"model": {"pre_tokenizer": seq(TEKKEN_PATTERN)}}).encode()) is None
+    dup_bytes = (
+        b'{"pre_tokenizer":'
+        + json.dumps(seq(TEKKEN_PATTERN)).encode()
+        + b',"pre_tokenizer":'
+        + json.dumps(seq(QWEN2_PATTERN)).encode()
+        + b"}"
+    )
+    assert find_pre_tokenizer_scanner(dup_bytes) is None
+    assert find_pre_tokenizer_scanner(json.dumps({"pre_tokenizer": seq("[a-z]+")}).encode()) is None
+    assert find_pre_tokenizer_scanner(json.dumps({"pre_tokenizer": {"type": "Whitespace"}}).encode()) is None
+    assert find_pre_tokenizer_scanner(b"[1, 2, 3]") is None
+    assert find_pre_tokenizer_scanner(b'{"pre_tokenizer": {broken') is None
+
+    # Escaped key falls back to None in the probe, so find_lazy_tokenizer falls back to the full build.
+    tok_dir = tmp_path / "escaped_key"
+    _save_synthetic_tokenizer(tok_dir)
+    tj_path = tok_dir / "tokenizer.json"
+    raw = tj_path.read_bytes().replace(b'"pre_tokenizer"', b'"pre\\u005ftokenizer"', 1)
+    assert find_pre_tokenizer_scanner(raw) is None
+    tj_path.write_bytes(raw)
+    try:
+        proxy = find_lazy_tokenizer(
+            str(tok_dir),
+            hf_loader=lambda: (_ for _ in ()).throw(AssertionError("should not load HF")),
+        )
+        assert isinstance(proxy, LazyFastTokenizer)
+        assert proxy.native_build_scanner is None
+    finally:
+        bpe_encoder.abort_warm_native_bpe_build()
+
+
+def test_warm_build_lifecycle_no_orphans_on_exit_abort_or_none(tmp_path: Path, monkeypatch):
+    """Detached warm builds leave zero orphan processes or staging dirs after exit, abort, or None return."""
+    tok_dir = tmp_path / "tok"
+    _save_synthetic_tokenizer(tok_dir)
+
+    # 1. Explicit start + abort cleans up process group and staging directory.
+    abort_cache = tmp_path / "abort_cache"
+    pending, eff_scanner = bpe_encoder.start_warm_native_bpe_build(
+        cache_dir=abort_cache, scanner=bpe_encoder.SCANNER_TEKKEN, include_parquet=True
+    )
+    assert pending is not None and pending.proc is not None
+    assert eff_scanner == bpe_encoder.SCANNER_TEKKEN
+    pgid = pending.proc.pid
+    bpe_encoder.abort_warm_native_bpe_build(pending)
+    assert bpe_encoder._warm_build is None
+    with pytest.raises(ProcessLookupError):
+        os.killpg(pgid, 0)
+    assert not list(abort_cache.glob(".bpe_build_*"))
+
+    # 2. find_lazy_tokenizer returning None after probing a valid pre_tokenizer aborts its warm build.
+    none_dir = tmp_path / "tok_none"
+    _save_synthetic_tokenizer(none_dir)
+    tj_path = none_dir / "tokenizer.json"
+    tj = json.loads(tj_path.read_text(encoding="utf-8"))
+    tj["padding"] = {"strategy": "BatchLongest"}
+    tj_path.write_text(json.dumps(tj), encoding="utf-8")
+    none_xdg = tmp_path / "none_xdg"
+    none_cache = none_xdg / "halo_bpe_cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(none_xdg))
+    started_pgids: list[int] = []
+    orig_start = bpe_encoder._PendingBuild.start
+
+    def _spy_start(self):
+        orig_start(self)
+        assert self.proc is not None
+        started_pgids.append(self.proc.pid)
+
+    monkeypatch.setattr(bpe_encoder._PendingBuild, "start", _spy_start)
+    assert (
+        find_lazy_tokenizer(
+            str(none_dir),
+            hf_loader=lambda: (_ for _ in ()).throw(AssertionError("should not call")),
+        )
+        is None
+    )
+    assert len(started_pgids) == 1
+    assert bpe_encoder._warm_build is None
+    with pytest.raises(ProcessLookupError):
+        os.killpg(started_pgids[0], 0)
+    assert not list(none_cache.glob(".bpe_build_*"))
+
+    # 3. Standalone cold load_tokenizer in a subprocess that exits immediately leaves zero orphans.
+    sub_xdg = tmp_path / "sub_xdg"
+    sub_cache = sub_xdg / "halo_bpe_cache"
+    pgid_file = tmp_path / "sub_pgid.txt"
+    sub_code = (
+        "from pathlib import Path\n"
+        "from halo.data.bpe import encoder as bpe_encoder\n"
+        "from halo.data.preprocessed import prepare_dataset_tool\n"
+        "from halo.data.preprocessed.metadata import PreprocessingConfig\n"
+        f"cfg = PreprocessingConfig(model_name_or_path={str(tok_dir)!r}, mode='text')\n"
+        "tok = prepare_dataset_tool.load_tokenizer(cfg)\n"
+        "assert tok.native_build_scanner == bpe_encoder.SCANNER_TEKKEN\n"
+        "w = bpe_encoder._warm_build\n"
+        "assert w is not None and w.proc is not None\n"
+        f"Path({str(pgid_file)!r}).write_text(str(w.proc.pid), encoding='utf-8')\n"
+    )
+    env = {**os.environ, "XDG_CACHE_HOME": str(sub_xdg)}
+    proc = subprocess.run([sys.executable, "-c", sub_code], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"subprocess failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    sub_pgid = int(pgid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.killpg(sub_pgid, 0)
+    assert not list(sub_cache.glob(".bpe_build_*"))
 
 
 if __name__ == "__main__":

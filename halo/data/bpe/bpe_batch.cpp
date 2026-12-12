@@ -8,14 +8,43 @@ uint8_t encode_doc_dispatch(
     BpeEncoder& enc, const uint8_t* data, uint32_t len, bool check_nfc, bool truncate, OutSink& sink
 ) {
     uint32_t mode = enc.tables->scanner_mode;
+#ifdef HALO_SCANNER_QWEN2
     if (mode == SCANNER_QWEN2) return enc.encode_doc_qwen2(data, len, check_nfc, truncate, sink);
+#endif
+#ifdef HALO_SCANNER_O200K
     if (mode == SCANNER_O200K) return enc.encode_doc_o200k(data, len, check_nfc, truncate, sink);
+#endif
+#ifdef HALO_SCANNER_TEKKEN
     if (mode == SCANNER_TEKKEN) return enc.encode_doc_tekken(data, len, check_nfc, truncate, sink);
-    return enc.encode_doc_char_sp(data, len, truncate, sink);
+#endif
+#ifdef HALO_SCANNER_CHAR_SP
+    if (mode == SCANNER_CHAR_SP) return enc.encode_doc_char_sp(data, len, truncate, sink);
+#endif
+    (void)data;
+    (void)len;
+    (void)check_nfc;
+    (void)truncate;
+    (void)sink;
+    (void)mode;
+    enc.oom = true;
+    return FALLBACK_HF;
 }
 
 bool valid_scanner_mode(uint32_t mode) {
-    return mode == SCANNER_QWEN2 || mode == SCANNER_O200K || mode == SCANNER_TEKKEN || mode == SCANNER_CHAR_SP;
+    return false
+#ifdef HALO_SCANNER_QWEN2
+           || mode == SCANNER_QWEN2
+#endif
+#ifdef HALO_SCANNER_O200K
+           || mode == SCANNER_O200K
+#endif
+#ifdef HALO_SCANNER_TEKKEN
+           || mode == SCANNER_TEKKEN
+#endif
+#ifdef HALO_SCANNER_CHAR_SP
+           || mode == SCANNER_CHAR_SP
+#endif
+        ;
 }
 
 int encode_batch_impl(
