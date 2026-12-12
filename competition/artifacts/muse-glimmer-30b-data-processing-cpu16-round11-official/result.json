@@ -27,9 +27,9 @@
  ],
  "warm_up": "run",
  "base_commit": "f08583f65e4bb927f0f3d61d6d16daaa01ef7824",
- "head_commit": "5a48dd43ac1eb8c26f9032a7b5895279c51ed6a8",
+ "head_commit": "f0182b153bf771258b7f52ca2d4e990c2948d56b",
  "head": {
-  "commit": "5a48dd43ac1eb8c26f9032a7b5895279c51ed6a8",
+  "commit": "f0182b153bf771258b7f52ca2d4e990c2948d56b",
   "modified": false,
   "changes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
  },
@@ -368,115 +368,115 @@
    "fit_problems": [],
    "base_fits": true,
    "head_fits": true,
-   "base_rate": 3154.1761291950543,
+   "base_rate": 3260.408855270451,
    "base_repeats": [
-    3117.692907248636,
-    3106.554830692762,
-    3261.7913758236023,
-    3211.4069173705,
-    3154.1761291950543
+    3338.8981636060103,
+    3317.409766454353,
+    2964.368293116737,
+    3256.056264652253,
+    3260.408855270451
    ],
-   "base_launch_seconds": 52.1,
-   "base_cpu_share": 0.6406274356975837,
+   "base_launch_seconds": 54.4,
+   "base_cpu_share": 0.6501293789808917,
    "base_cgroup_cpu_share": null,
    "base_launches": [
     {
-     "input_rows_per_second": 3117.692907248636,
-     "total_s": 32.075,
-     "cpu_seconds": 328.77,
-     "launch_seconds": 52.3,
+     "input_rows_per_second": 3338.8981636060103,
+     "total_s": 29.95,
+     "cpu_seconds": 318.3,
+     "launch_seconds": 52.6,
      "cgroup_cpu_seconds": null,
      "dir": "/tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/base-1"
     },
     {
-     "input_rows_per_second": 3106.554830692762,
-     "total_s": 32.19,
-     "cpu_seconds": 320.21,
-     "launch_seconds": 52.4,
+     "input_rows_per_second": 3317.409766454353,
+     "total_s": 30.144,
+     "cpu_seconds": 313.56,
+     "launch_seconds": 54.8,
      "cgroup_cpu_seconds": null,
      "dir": "/tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/base-2"
     },
     {
-     "input_rows_per_second": 3261.7913758236023,
-     "total_s": 30.658,
-     "cpu_seconds": 315.43,
-     "launch_seconds": 51.2,
+     "input_rows_per_second": 2964.368293116737,
+     "total_s": 33.734,
+     "cpu_seconds": 355.7,
+     "launch_seconds": 56.3,
      "cgroup_cpu_seconds": null,
      "dir": "/tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/base-3"
     },
     {
-     "input_rows_per_second": 3211.4069173705,
-     "total_s": 31.139,
-     "cpu_seconds": 320.13,
-     "launch_seconds": 51.3,
+     "input_rows_per_second": 3256.056264652253,
+     "total_s": 30.712,
+     "cpu_seconds": 318.87,
+     "launch_seconds": 54.0,
      "cgroup_cpu_seconds": null,
      "dir": "/tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/base-4"
     },
     {
-     "input_rows_per_second": 3154.1761291950543,
-     "total_s": 31.704,
-     "cpu_seconds": 323.49,
-     "launch_seconds": 52.1,
+     "input_rows_per_second": 3260.408855270451,
+     "total_s": 30.671,
+     "cpu_seconds": 316.39,
+     "launch_seconds": 54.4,
      "cgroup_cpu_seconds": null,
      "dir": "/tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/base-5"
     }
    ],
-   "head_rate": 27548.209366391184,
+   "head_rate": 60716.45415907711,
    "head_repeats": [
-    27548.209366391184,
-    25163.56316054353,
-    28481.913984619765,
-    28137.31007315701,
-    26997.840172786175
+    61199.51040391677,
+    63979.52655150352,
+    60679.61165048544,
+    60716.45415907711,
+    58582.30814294083
    ],
-   "head_launch_seconds": 24.5,
-   "head_cpu_share": 0.24936691052335397,
+   "head_launch_seconds": 26.5,
+   "head_cpu_share": 0.5106334149326806,
    "head_cgroup_cpu_share": null,
    "head_launches": [
     {
-     "input_rows_per_second": 27548.209366391184,
-     "total_s": 3.63,
-     "cpu_seconds": 14.64,
-     "launch_seconds": 24.5,
+     "input_rows_per_second": 61199.51040391677,
+     "total_s": 1.634,
+     "cpu_seconds": 13.35,
+     "launch_seconds": 27.7,
      "cgroup_cpu_seconds": null,
      "dir": "/tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/head-1"
     },
     {
-     "input_rows_per_second": 25163.56316054353,
-     "total_s": 3.974,
-     "cpu_seconds": 15.02,
-     "launch_seconds": 25.5,
+     "input_rows_per_second": 63979.52655150352,
+     "total_s": 1.563,
+     "cpu_seconds": 12.13,
+     "launch_seconds": 25.0,
      "cgroup_cpu_seconds": null,
      "dir": "/tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/head-2"
     },
     {
-     "input_rows_per_second": 28481.913984619765,
-     "total_s": 3.511,
-     "cpu_seconds": 14.09,
-     "launch_seconds": 24.1,
+     "input_rows_per_second": 60679.61165048544,
+     "total_s": 1.648,
+     "cpu_seconds": 13.52,
+     "launch_seconds": 28.4,
      "cgroup_cpu_seconds": null,
      "dir": "/tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/head-3"
     },
     {
-     "input_rows_per_second": 28137.31007315701,
-     "total_s": 3.554,
-     "cpu_seconds": 14.18,
-     "launch_seconds": 23.8,
+     "input_rows_per_second": 60716.45415907711,
+     "total_s": 1.647,
+     "cpu_seconds": 13.57,
+     "launch_seconds": 26.5,
      "cgroup_cpu_seconds": null,
      "dir": "/tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/head-4"
     },
     {
-     "input_rows_per_second": 26997.840172786175,
-     "total_s": 3.704,
-     "cpu_seconds": 14.76,
-     "launch_seconds": 24.5,
+     "input_rows_per_second": 58582.30814294083,
+     "total_s": 1.707,
+     "cpu_seconds": 13.93,
+     "launch_seconds": 25.9,
      "cgroup_cpu_seconds": null,
      "dir": "/tmp/track-root-ab/results/muse-glimmer-30b-data-processing-cpu16/sample/head-5"
     }
    ],
-   "noise_margin": 0.08272551476692253,
+   "noise_margin": 0.08311241045762768,
    "within_noise": false,
-   "speedup": 8.73388429752066,
+   "speedup": 18.62234365513054,
    "checks": {
     "inputs": {
      "pass": true,
@@ -516,25 +516,25 @@
     "cold_launches": {
      "limit": 4.0,
      "base": {
-      "warm_up_s": 32.299,
-      "measured_median_s": 31.704,
-      "ratio": 1.019,
-      "warm_up_launch_s": 52.8
+      "warm_up_s": 29.88,
+      "measured_median_s": 30.671,
+      "ratio": 0.974,
+      "warm_up_launch_s": 53.1
      },
      "head": {
-      "warm_up_s": 3.67,
-      "measured_median_s": 3.63,
-      "ratio": 1.011,
-      "warm_up_launch_s": 24.7
+      "warm_up_s": 1.762,
+      "measured_median_s": 1.647,
+      "ratio": 1.07,
+      "warm_up_launch_s": 27.7
      },
      "problems": [],
      "pass": true
     },
     "whole_launch": {
-     "clock_saved_s": 28.07,
-     "launch_saved_s": 27.6,
-     "needed_s": 11.06,
-     "margin_s": 16.54,
+     "clock_saved_s": 29.02,
+     "launch_saved_s": 27.9,
+     "needed_s": 11.77,
+     "margin_s": 16.13,
      "problems": [],
      "pass": true
     }
@@ -542,14 +542,14 @@
   }
  ],
  "verdict": {
-  "gain": 8.733884297520659,
+  "gain": 18.622343655130535,
   "points_measured": 1,
   "points_outside_noise": 1,
   "points_fit_on_head_only": [],
   "failed": [],
   "pass": true
  },
- "wall_seconds": 509.8,
- "launch_seconds": 459.2,
+ "wall_seconds": 565.6,
+ "launch_seconds": 486.4,
  "launches": 12
 }
